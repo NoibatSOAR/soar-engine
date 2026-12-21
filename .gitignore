@@ -1,0 +1,50 @@
+# Python이 만드는 임시 파일
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 가상환경
+.venv/
+venv/
+
+# 실제 설정값과 비밀. 예시 파일(.env.example)만 올립니다
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 실행 중에 생기는 기록과 데이터
+*.log
+*.log.*
+logs/
+*.sqlite
+*.sqlite3
+*.db
+
+# SQLite가 DB 파일 옆에 만드는 파일
+*-wal
+*-shm
+*-journal
+
+# 편집기와 OS가 만드는 파일
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# AI 코딩 도구의 지시 파일과 설정. 각자 PC에만 두고 올리지 않습니다
+AGENTS.md
+AGENTS.override.md
+AGENT.md
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.codex/
