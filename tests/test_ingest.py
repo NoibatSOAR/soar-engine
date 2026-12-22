@@ -1,8 +1,13 @@
 import json
+import sqlite3
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from soar_engine.ingest import extract
+from soar_engine import ingest
+from soar_engine.ingest import Counts, Ingestor, extract
+from soar_engine.store import Store
 
 ALERTS = Path(__file__).parent / "alerts"
 
@@ -93,6 +98,144 @@ class ExtractTest(unittest.TestCase):
         got = extract(a)
         self.assertEqual((got["target_value"], got["occurred_at"], got["alerted_at"]), (None, None, None))
         self.assertIn("출발지 주소 없음", got["problem"])
+
+
+class IngestTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.inbox, self.db = Path(tmp.name) / "inbox", Path(tmp.name) / "engine.db"
+        self.inbox.mkdir()
+        self.store = Store(self.db)
+        self.addCleanup(lambda: self.store.close())
+        self.ingestor = Ingestor(self.inbox, self.store)
+
+    def put(self, alert, name="1767574800.000000000001.json"):
+        raw = alert if isinstance(alert, bytes) else json.dumps(alert, ensure_ascii=False).encode()
+        (self.inbox / name).write_bytes(raw)
+        return raw
+
+    def rows(self, cols="alert_id"):
+        return self.store.db.execute(f"SELECT {cols} FROM events ORDER BY seq").fetchall()
+
+    def files(self, sub="."):
+        return sorted(p.name for p in (self.inbox / sub).iterdir() if p.is_file())
+
+    def test_all_rules_saved_as_received(self):
+        want = []
+        for n, p in enumerate(sorted(ALERTS.glob("*.json"))):
+            want.append((self.put(p.read_bytes(), f"{n}.json"),))
+        self.assertEqual(self.ingestor.poll(), Counts(saved=8))
+        self.assertEqual(self.rows("raw"), want)
+        self.assertEqual((self.files(), len(self.files("done"))), ([], 8))
+
+    def test_same_alert_stays_one_row(self):
+        for name in ("1.json", "1.json", "2.json"):
+            self.put(load("102002"), name)
+            self.ingestor.poll()
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual((self.files(), self.files("error")), ([], []))
+
+    def test_same_id_with_other_content_is_kept_aside(self):
+        first = self.put(load("102002"), "1.json")
+        self.ingestor.poll()
+        other = load("102002")
+        other["data"]["dstuser"] = "user9"
+        self.put(other, "1.json")
+        self.assertEqual(self.ingestor.poll(), Counts(bad=1))
+        self.assertEqual(self.rows("raw"), [(first,)])
+        self.assertEqual(self.files("error"), ["1.json"])
+
+    def test_broken_files_do_not_stop_the_rest(self):
+        good = load("102002")
+        broken = [
+            b"", b'{"id": "1.1", "rule"', b"\xff\xfe\x00", b"[]", b"null", b"{}", b"[" * 200000,
+            b'{"id": 1, "rule": {"id": "102002"}}', b'{"id": "1.1", "rule": "x"}', b'{"id": "1.1", "rule": {"id": "a"}}',
+        ]  # fmt: skip
+        for n, raw in enumerate(broken):
+            self.put(raw, f"a{n}.json")
+        self.put(good, "z.json")
+        self.assertEqual(self.ingestor.poll(), Counts(saved=1, bad=len(broken)))
+        self.assertEqual(len(self.files("error")), len(broken))
+
+    def test_unsavable_file_does_not_stop_the_rest(self):
+        self.put(load("102002"), "a.json")
+        self.put(b" " * (ingest.MAX_BYTES + 1), "b.json")
+        self.put(load("102003"), "c.json")
+        real = self.store.add_event
+
+        def add(event):  # 첫 파일은 DB가 받지 못하는 글자가 든 것으로 본다
+            return real({**event, "room": "\ud800"} if event["file_name"] == "a.json" else event)
+
+        with mock.patch.object(self.store, "add_event", add):
+            self.assertEqual(self.ingestor.poll(), Counts(saved=1, bad=2))
+        self.assertEqual((self.files("error"), self.files("done")), (["a.json", "b.json"], ["c.json"]))
+
+    def test_broken_file_does_not_overwrite_earlier_one(self):
+        for raw in (b"x", b"y", b"x"):
+            self.put(raw, "a.json")
+            self.ingestor.poll()
+        self.assertEqual(self.files("error"), ["a.json", "a.json.1"])
+
+    def test_unknown_rule_is_saved(self):
+        a = load("102002")
+        a["rule"]["id"] = "999999"
+        self.put(a)
+        self.assertEqual(self.ingestor.poll(), Counts(saved=1))
+        self.assertEqual(self.rows("rule_id, kind, target_value"), [("999999", "unknown", None)])
+
+    def test_lone_surrogate_is_saved(self):
+        a = load("102002")
+        a["data"]["room"] = "r\ud800"
+        self.put(json.dumps(a).encode())
+        self.assertEqual(self.ingestor.poll(), Counts(saved=1))
+        self.assertEqual(self.rows("room"), [("r\\ud800",)])
+
+    def test_unfinished_and_other_files_are_left_alone(self):
+        for name in (".1.json.123.tmp", ".hidden.json", "readme.txt"):
+            self.put(load("102002"), name)
+        (self.inbox / "folder.json").mkdir()
+        self.assertEqual(self.ingestor.poll(), Counts(skipped=1))
+        self.assertEqual(len(self.files()), 3)
+
+    def test_stopped_after_save_before_move(self):
+        self.put(load("102002"))
+        with mock.patch.object(ingest, "_move", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.ingestor.poll()
+        self.reopen()
+        self.assertEqual((len(self.rows()), len(self.files())), (1, 1))
+        self.assertEqual(self.ingestor.poll(), Counts(duplicate=1))
+        self.assertEqual((len(self.rows()), self.files()), (1, []))
+
+    def test_stopped_before_save(self):
+        self.put(load("102002"))
+        with mock.patch.object(self.store, "add_event", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.ingestor.poll()
+        self.reopen()
+        self.assertEqual((len(self.rows()), len(self.files())), (0, 1))
+        self.assertEqual(self.ingestor.poll(), Counts(saved=1))
+
+    def test_db_error_leaves_file(self):
+        self.put(load("102002"))
+        self.store.db.execute("PRAGMA query_only = ON")  # SQLite가 실제로 쓰기를 거절하게 한다
+        with self.assertRaises(sqlite3.OperationalError):
+            self.ingestor.poll()
+        self.assertEqual((len(self.rows()), len(self.files())), (0, 1))
+        self.store.db.execute("PRAGMA query_only = OFF")
+        self.assertEqual(self.ingestor.poll(), Counts(saved=1))
+
+    def test_move_error_leaves_file(self):
+        self.put(load("102002"))
+        with mock.patch.object(ingest, "_move", side_effect=PermissionError):
+            self.assertEqual(self.ingestor.poll(), Counts(saved=1, skipped=1))
+        self.assertEqual(self.ingestor.poll(), Counts(duplicate=1))
+        self.assertEqual((len(self.rows()), self.files()), (1, []))
+
+    def reopen(self):
+        self.store.close()
+        self.store = Store(self.db)
+        self.ingestor = Ingestor(self.inbox, self.store)
 
 
 if __name__ == "__main__":

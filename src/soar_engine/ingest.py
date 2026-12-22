@@ -1,9 +1,26 @@
-"""경보에서 판단에 쓸 값을 뽑는다. 판단과 조치는 하지 않는다."""
+"""inbox의 경보 파일을 읽어 저장하고, 판단에 쓸 값을 뽑는다. 판단과 조치는 하지 않는다.
+
+경보 1건이 파일 1개다. 쓰는 쪽이 다 쓴 뒤에 이름을 .json으로 바꾸므로, 보이는 .json은 완성된 파일이다.
+원문을 DB에 넣은 다음에 파일을 옮긴다. 그 사이에 꺼지면 파일이 inbox에 남아 다시 읽고,
+같은 경보 id는 한 줄만 남는다. 그래서 경보가 빠지거나 두 번 저장되지 않는다.
+"""
 
 import ipaddress
 import json
+import logging
+import os
 import re
+import stat
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
+from pathlib import Path
+
+from soar_engine.store import Store
+
+log = logging.getLogger("soar_engine.ingest")
+
+MAX_BYTES = 1024 * 1024  # Wazuh 경보는 보통 몇 KB다. 이보다 큰 파일은 읽지 않고 error로 옮긴다
 
 # Wazuh 룰 번호 → 갈래. 여기 없는 번호도 저장하고 갈래를 unknown으로 둔다
 KINDS = {
@@ -28,6 +45,14 @@ ACCESS_LOG_TIME = re.compile(r'\[(\d{1,2}/\w{3}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})\
 
 class BadAlert(ValueError):
     """경보로 읽을 수 없는 파일."""
+
+
+@dataclass
+class Counts:
+    saved: int = 0
+    duplicate: int = 0
+    bad: int = 0
+    skipped: int = 0  # 이번에 읽거나 옮기지 못해 inbox에 남긴 파일
 
 
 def parse(raw: bytes) -> dict:
@@ -99,6 +124,74 @@ def extract(alert: dict) -> dict:
             problems.append("풀린 계정 없음")
     out["problem"] = ", ".join(problems) or None
     return out
+
+
+class Ingestor:
+    def __init__(self, inbox: Path, store: Store):
+        self.inbox, self.store = inbox, store
+        self.done, self.error = inbox / "done", inbox / "error"
+        self.done.mkdir(exist_ok=True)
+        self.error.mkdir(exist_ok=True)
+        self._warned: set[str] = set()
+
+    def poll(self, stopping: Callable[[], bool] = lambda: False) -> Counts:
+        """inbox를 한 번 훑는다. DB 오류는 그대로 올린다. 그때 파일은 inbox에 남아 있다."""
+        counts = Counts()
+        # 이름순이 곧 경보가 난 순서다
+        names = sorted(n for n in os.listdir(self.inbox) if n.endswith(".json") and not n.startswith("."))
+        self._warned.intersection_update(names)
+        for name in names:
+            if stopping():
+                break
+            try:
+                self._take(self.inbox / name, counts)
+            except OSError as e:
+                counts.skipped += 1
+                if name not in self._warned:  # 0.5초마다 같은 줄을 남기지 않는다
+                    self._warned.add(name)
+                    log.warning("파일을 읽거나 옮기지 못해 inbox에 둠: %s (%s)", name, e)
+        return counts
+
+    def _take(self, path: Path, counts: Counts) -> None:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("보통 파일이 아님")
+        try:
+            if info.st_size > MAX_BYTES:
+                raise BadAlert(f"너무 큼: {info.st_size}바이트")
+            raw = path.read_bytes()
+            event = extract(parse(raw))
+            event.update(raw=raw, file_name=path.name, received_at=_utc(datetime.now(UTC)))
+            new = self.store.add_event(event)
+        except ValueError as e:
+            # BadAlert와 DB에 넣을 수 없는 글자. 파일 하나 때문에 뒤의 경보가 막히지 않게 치우고 계속한다
+            _move(path, self.error)
+            counts.bad += 1
+            log.warning("저장할 수 없는 파일을 error로 옮김: %s (%s)", path.name, str(e)[:200])
+            return
+        if new:
+            counts.saved += 1
+            log.info("저장: 경보 %s, 룰 %s, %s", event["alert_id"], event["rule_id"], event["kind"])
+            if event["problem"]:
+                log.warning("값을 못 뽑음: 경보 %s (%s)", event["alert_id"], event["problem"])
+            _move(path, self.done)
+        elif self.store.raw_of(event["alert_id"]).rstrip() == raw.rstrip():
+            _move(path, self.done)
+            counts.duplicate += 1
+            log.info("이미 있는 경보: %s", event["alert_id"])
+        else:
+            _move(path, self.error)
+            counts.bad += 1
+            log.warning("같은 경보 id인데 내용이 달라 error로 옮김: %s", path.name)
+
+
+def _move(path: Path, folder: Path) -> None:
+    """파일을 옮긴다. 같은 이름이 있는데 내용이 다르면 덮어쓰지 않고 번호를 붙인다."""
+    dest, n = folder / path.name, 0
+    while dest.exists() and dest.read_bytes() != path.read_bytes():
+        n += 1
+        dest = folder / f"{path.name}.{n}"
+    os.replace(path, dest)
 
 
 def _text(value: object) -> str | None:
