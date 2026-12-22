@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import re
+from datetime import UTC, datetime, tzinfo
 
 # Wazuh 룰 번호 → 갈래. 여기 없는 번호도 저장하고 갈래를 unknown으로 둔다
 KINDS = {
@@ -19,6 +20,10 @@ KINDS = {
 # ModSecurity가 줄 끝에 붙이는 요청 식별자. 뒤에는 아무것도 없거나 referer만 온다.
 # 처음 맞는 것만 쓴다. 요청에 넣은 가짜 식별자는 이 자리에 올 수 없거나 진짜보다 뒤에 온다
 REQUEST_ID = re.compile(r'\[unique_id "([A-Za-z0-9@_-]+)"\](?:, referer: .*)?$', re.M)
+
+ERROR_LOG_TIME = re.compile(r"\[\w{3} (\w{3} +\d{1,2} \d\d:\d\d:\d\d)(\.\d{1,6})? (\d{4})\]")
+# 뒤의 '] "'까지 본다. 접속 로그는 요청에 든 따옴표를 \"로 바꿔 적으므로 사용자 이름에 넣은 가짜 시각은 맞지 않는다
+ACCESS_LOG_TIME = re.compile(r'\[(\d{1,2}/\w{3}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})\] "')
 
 
 class BadAlert(ValueError):
@@ -49,6 +54,14 @@ def extract(alert: dict) -> dict:
     full_log = full_log if isinstance(full_log, str) else ""
     problems = []
 
+    alerted = _iso_time(alert.get("timestamp"))
+    occurred_at = _utc(_log_time(kind, data, full_log, alerted.tzinfo if alerted else None))
+    alerted_at = _utc(alerted)
+    if not alerted_at:
+        problems.append("경보 시각 없음")
+    if not occurred_at:
+        problems.append("로그 시각 없음")
+
     out = {
         "alert_id": alert["id"],
         "rule_id": rule_id,
@@ -59,6 +72,8 @@ def extract(alert: dict) -> dict:
         "src_ip": _text(data.get("srcip")) or _text(data.get("src_ip")),
         "room": None,
         "request_id": None,
+        "occurred_at": occurred_at,
+        "alerted_at": alerted_at,
     }
     if kind in ("waf", "admin_login"):
         out["target_type"] = "ip"
@@ -109,4 +124,38 @@ def _ip(value: object) -> str | None:
     try:
         return str(ipaddress.ip_address(value)) if isinstance(value, str) and "%" not in value else None
     except ValueError:
+        return None
+
+
+def _iso_time(value: object) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return t if t and t.tzinfo else None
+
+
+def _log_time(kind: str, data: dict, full_log: str, local: tzinfo | None) -> datetime | None:
+    """로그에 찍힌 시각. 갈래마다 정해진 자리에서만 읽는다. 다른 자리의 시각은 공격자가 적은 것일 수 있다."""
+    if kind not in ("waf", "admin_login"):
+        return _iso_time(data.get("ts"))
+    try:
+        if kind == "waf" and (m := ERROR_LOG_TIME.match(full_log)):
+            # Apache 오류 로그에는 시간대가 없다. 웹 서버와 관리 서버의 시간대가 같다고 보고 경보의 것을 쓴다
+            t = datetime.strptime(f"{m[3]} {m[1]}{m[2] or '.0'}", "%Y %b %d %H:%M:%S.%f")
+            return t.replace(tzinfo=local) if local else None
+        if kind == "admin_login" and (m := ACCESS_LOG_TIME.search(full_log)):
+            return datetime.strptime(m[1], "%d/%b/%Y:%H:%M:%S %z")
+    except ValueError:
+        pass
+    return None
+
+
+def _utc(t: datetime | None) -> str | None:
+    """길이가 늘 같은 UTC 글자. 글자로 비교해도 시각 순서가 된다."""
+    if t is None:
+        return None
+    try:
+        return t.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    except OverflowError:
         return None
