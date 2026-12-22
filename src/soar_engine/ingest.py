@@ -9,6 +9,11 @@ KINDS = {
     "100001": "waf",  # 웹 방화벽이 공격으로 판단, 막지 않음
     "100002": "waf",  # 웹 방화벽이 공격으로 판단하고 막음
     "100150": "admin_login",  # 관리자 로그인 거절 반복
+    "102001": "messenger",  # 로그인하지 않은 접속
+    "102002": "messenger",  # 구성원이 아닌 방의 기록 요청
+    "102003": "messenger",  # 보낸 사람 이름 위조
+    "102050": "messenger",  # 방 번호 대입
+    "102005": "screen_release",  # 관리자 화면에서 정지 해제
 }
 
 # ModSecurity가 줄 끝에 붙이는 요청 식별자. 뒤에는 아무것도 없거나 referer만 온다.
@@ -50,7 +55,9 @@ def extract(alert: dict) -> dict:
         "kind": kind,
         "target_type": None,
         "target_value": None,
-        "src_ip": _text(data.get("srcip")),
+        "actor": None,
+        "src_ip": _text(data.get("srcip")) or _text(data.get("src_ip")),
+        "room": None,
         "request_id": None,
     }
     if kind in ("waf", "admin_login"):
@@ -63,6 +70,18 @@ def extract(alert: dict) -> dict:
         out["request_id"] = found[1] if found else None
         if not found:
             problems.append("요청 식별자 없음")
+    if kind == "messenger":
+        # 로그인하지 않은 연결은 계정이 없는 것이 정상이라 problem에 적지 않는다
+        out["target_type"] = "account"
+        out["target_value"] = _name(data.get("dstuser"), full_log, "user")
+        out["room"] = _name(data.get("room"), full_log, "room")
+    if kind == "screen_release":
+        # 이 룰만 칸의 뜻이 다르다. target이 풀린 계정이고 dstuser는 푼 사람이다
+        out["target_type"] = "account"
+        out["target_value"] = _name(data.get("target"), full_log, "target")
+        out["actor"] = _name(data.get("dstuser"), full_log, "user")
+        if not out["target_value"]:
+            problems.append("풀린 계정 없음")
     out["problem"] = ", ".join(problems) or None
     return out
 
@@ -73,6 +92,16 @@ def _text(value: object) -> str | None:
         return None
     # 짝이 없는 유니코드 조각은 SQLite에 넣을 수 없어 \udXXX 글자로 바꾼다. 원문은 raw에 그대로 있다
     return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _name(value: object, full_log: str, key: str) -> str | None:
+    """메신저의 계정이나 방 이름. 이름이 정말 null이면 원래 로그의 key 칸에 따옴표가 있는지로 가린다."""
+    if value == "null":
+        try:
+            return "null" if json.loads(full_log)[key] == "null" else None
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return None
+    return _text(value)
 
 
 def _ip(value: object) -> str | None:

@@ -29,6 +29,25 @@ class ExtractTest(unittest.TestCase):
             request_id=None, problem=None,
         )  # fmt: skip
 
+    def test_messenger(self):
+        self.check("102001", kind="messenger", target_type="account", target_value=None, problem=None)
+        self.check("102002", target_value="user1", room="r9", src_ip="192.0.2.10", actor=None)
+        self.check("102003", target_value="user1", room="r1")  # 적힌 이름 user2가 아니라 로그인한 계정
+        self.check("102050", target_value="user1", room="r5")
+
+    def test_screen_release_swaps_fields(self):
+        self.check("102005", kind="screen_release", target_value="user1", actor="admin1", src_ip="192.0.2.10")
+
+    def test_account_really_named_null(self):
+        a = load("102002")
+        a["data"]["dstuser"] = "null"
+        a["full_log"] = a["full_log"].replace('"user":"user1"', '"user":"null"')
+        self.assertEqual(extract(a)["target_value"], "null")
+        a = load("102005")
+        a["data"]["target"] = "null"
+        a["full_log"] = a["full_log"].replace('"target":"user1"', '"target":"null"')
+        self.assertEqual((extract(a)["target_value"], extract(a)["problem"]), ("null", None))
+
     def test_address_with_zone_is_not_a_target(self):
         a = load("100001")
         a["data"]["srcip"] = "fe80::1%\ud800"
