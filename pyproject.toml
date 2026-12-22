@@ -9,5 +9,8 @@ description = "Wazuh 경보를 받아 정해 둔 절차에 따라 대응하는 �
 requires-python = ">=3.12"
 dependencies = []
 
+[project.scripts]
+soar-engine = "soar_engine.engine:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,6 +1,10 @@
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -236,6 +240,44 @@ class IngestTest(unittest.TestCase):
         self.store.close()
         self.store = Store(self.db)
         self.ingestor = Ingestor(self.inbox, self.store)
+
+
+class CommandTest(unittest.TestCase):
+    def test_killed_again_and_again(self):
+        """프로세스를 여러 번 강제로 끝내도 경보가 빠지거나 두 번 저장되지 않는다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, db = Path(tmp) / "inbox", Path(tmp) / "engine.db"
+            inbox.mkdir()
+            cmd = [sys.executable, "-m", "soar_engine", "--inbox", str(inbox), "--db", str(db)]
+            env = {**os.environ, "PYTHONPATH": str(Path(ingest.__file__).parents[1])}
+            alert, sent, killed_midway = load("102002"), {}, 0
+
+            def done():
+                return list((inbox / "done").glob("*.json"))
+
+            for _ in range(4):
+                for n in range(len(sent), len(sent) + 100):
+                    alert["id"] = f"1767574800.{n}"
+                    sent[alert["id"]] = json.dumps(alert).encode()
+                    (inbox / f"1767574800.{n:012d}.json").write_bytes(sent[alert["id"]])
+                goal, deadline = len(done()) + 10, time.monotonic() + 20
+                p = subprocess.Popen(cmd, env=env, stderr=subprocess.DEVNULL)
+                try:
+                    while len(done()) < goal:  # 몇 건 처리하는 것을 본 뒤에 끝낸다
+                        self.assertLess(time.monotonic(), deadline, "엔진이 경보를 처리하지 않음")
+                        time.sleep(0.005)
+                finally:
+                    p.kill()
+                    p.wait()
+                killed_midway += any(inbox.glob("*.json"))
+            self.assertGreater(killed_midway, 0)
+            subprocess.run([*cmd, "--once"], env=env, check=True, capture_output=True)
+            con = sqlite3.connect(db)
+            rows = con.execute("SELECT alert_id, raw FROM events").fetchall()
+            con.close()
+            self.assertEqual((len(rows), dict(rows)), (len(sent), sent))
+            self.assertEqual(sorted(p.read_bytes() for p in done()), sorted(sent.values()))
+            self.assertEqual(list(inbox.glob("*.json")), [])
 
 
 if __name__ == "__main__":
