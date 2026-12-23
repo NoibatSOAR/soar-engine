@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
-from soar_engine.store import Store
+from soar_engine.store import COLUMNS, Store
 
 log = logging.getLogger("soar_engine.ingest")
 
@@ -136,6 +136,13 @@ def extract(alert: dict) -> dict:
     return out
 
 
+def blank(alert: dict, problem: str) -> dict:
+    """값을 뽑지 못한 경보. 경보 id와 룰 번호만 남기고 나머지는 비운다."""
+    rule_id = str(alert["rule"]["id"])
+    known = {"alert_id": alert["id"], "rule_id": rule_id, "kind": KINDS.get(rule_id, "unknown"), "problem": problem}
+    return dict.fromkeys(COLUMNS) | known
+
+
 class Ingestor:
     def __init__(self, inbox: Path, store: Store):
         self.inbox, self.store = inbox, store
@@ -170,7 +177,13 @@ class Ingestor:
             if info.st_size > MAX_BYTES:
                 raise BadAlert(f"너무 큼: {info.st_size}바이트")
             raw = path.read_bytes()
-            event = extract(parse(raw))
+            alert = parse(raw)
+            try:
+                event = extract(alert)
+            except Exception as e:
+                # 예상하지 못한 오류. 여기서 꺼지면 뒤의 경보가 모두 막히고 알림도 보낼 수 없다
+                log.exception("값을 뽑다가 오류: %s", path.name)
+                event = blank(alert, f"값을 뽑다가 오류: {type(e).__name__}")
             event.update(raw=raw, file_name=path.name, received_at=_utc(datetime.now(UTC)))
             new = self.store.add_event(event)
         except ValueError as e:

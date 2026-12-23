@@ -165,6 +165,7 @@ class IngestTest(unittest.TestCase):
             want.append((self.put(p.read_bytes(), f"{n}.json"),))
         self.assertEqual(self.ingestor.poll(), Counts(saved=8))
         self.assertEqual(self.rows("raw"), want)
+        self.assertEqual(self.rows("problem"), [(None,)] * 8)
         self.assertEqual((self.files(), len(self.files("done"))), ([], 8))
 
     def test_same_alert_stays_one_row(self):
@@ -208,6 +209,22 @@ class IngestTest(unittest.TestCase):
         with mock.patch.object(self.store, "add_event", add):
             self.assertEqual(self.ingestor.poll(), Counts(saved=1, bad=2))
         self.assertEqual((self.files("error"), self.files("done")), (["a.json", "b.json"], ["c.json"]))
+
+    def test_error_while_extracting_is_saved(self):
+        raws = [self.put({**load("102002"), "id": f"1.{n}"}, f"{n}.json") for n in "123"]
+
+        def broken(alert):  # 두 번째 경보에서만 미리 생각하지 못한 오류가 나는 것으로 본다
+            if alert["id"] == "1.2":
+                raise AttributeError("예상하지 못한 오류")
+            return extract(alert)
+
+        with mock.patch.object(ingest, "extract", broken), self.assertLogs("soar_engine.ingest", "ERROR"):
+            self.assertEqual(self.ingestor.poll(), Counts(saved=3))
+        ok, bad = ("102002", "messenger", None), ("102002", "messenger", "값을 뽑다가 오류: AttributeError")
+        self.assertEqual(self.rows("rule_id, kind, problem"), [ok, bad, ok])
+        extracted = "target_type, target_value, actor, src_ip, room, request_id, occurred_at, alerted_at"
+        self.assertEqual(self.rows(extracted)[1], (None,) * 8)
+        self.assertEqual(self.rows("raw"), [(raw,) for raw in raws])
 
     def test_broken_file_does_not_overwrite_earlier_one(self):
         for raw in (b"x", b"y", b"x"):
