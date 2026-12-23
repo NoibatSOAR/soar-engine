@@ -1,7 +1,7 @@
 """inbox의 경보 파일을 읽어 저장하고, 판단에 쓸 값을 뽑는다. 판단과 조치는 하지 않는다.
 
 경보 1건이 파일 1개다. 쓰는 쪽이 다 쓴 뒤에 이름을 .json으로 바꾸므로, 보이는 .json은 완성된 파일이다.
-원문을 DB에 넣은 다음에 파일을 옮긴다. 그 사이에 꺼지면 파일이 inbox에 남아 다시 읽고,
+원문을 DB에 넣은 다음에 파일을 지운다. 그 사이에 꺼지면 파일이 inbox에 남아 다시 읽고,
 같은 경보 id는 한 줄만 남는다. 그래서 경보가 빠지거나 두 번 저장되지 않는다.
 """
 
@@ -54,7 +54,7 @@ class Counts:
     saved: int = 0
     duplicate: int = 0
     bad: int = 0
-    skipped: int = 0  # 이번에 읽거나 옮기지 못해 inbox에 남긴 파일
+    skipped: int = 0  # 이번에 읽거나 치우지 못해 inbox에 남긴 파일
 
 
 def parse(raw: bytes) -> dict:
@@ -146,8 +146,7 @@ def blank(alert: dict, problem: str) -> dict:
 class Ingestor:
     def __init__(self, inbox: Path, store: Store):
         self.inbox, self.store = inbox, store
-        self.done, self.error = inbox / "done", inbox / "error"
-        self.done.mkdir(exist_ok=True)
+        self.error = inbox / "error"
         self.error.mkdir(exist_ok=True)
         self._warned: set[str] = set()
 
@@ -166,7 +165,7 @@ class Ingestor:
                 counts.skipped += 1
                 if name not in self._warned:  # 0.5초마다 같은 줄을 남기지 않는다
                     self._warned.add(name)
-                    log.warning("파일을 읽거나 옮기지 못해 inbox에 둠: %s (%s)", name, e)
+                    log.warning("파일을 읽거나 치우지 못해 inbox에 둠: %s (%s)", name, e)
         return counts
 
     def _take(self, path: Path, counts: Counts) -> None:
@@ -197,9 +196,9 @@ class Ingestor:
             log.info("저장: 경보 %s, 룰 %s, %s", event["alert_id"], event["rule_id"], event["kind"])
             if event["problem"]:
                 log.warning("값을 확인할 경보: %s (%s)", event["alert_id"], event["problem"])
-            _move(path, self.done)
+            path.unlink()
         elif self.store.raw_of(event["alert_id"]).rstrip() == raw.rstrip():
-            _move(path, self.done)
+            path.unlink()
             counts.duplicate += 1
             log.info("이미 있는 경보: %s", event["alert_id"])
         else:

@@ -34,7 +34,7 @@ class Store:
     def __init__(self, path: Path | str):
         self.db = sqlite3.connect(path, timeout=5)
         self.db.execute("PRAGMA journal_mode=WAL")
-        # 커밋이 끝났다고 답한 경보는 전원이 나가도 남아야 한다. 그 뒤에 파일을 옮기기 때문이다
+        # 커밋이 끝났다고 답한 경보는 전원이 나가도 남아야 한다. 그 뒤에 파일을 지우기 때문이다
         self.db.execute("PRAGMA synchronous=FULL")
         with self.db:
             self.db.execute(SCHEMA)

@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -166,7 +167,7 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.ingestor.poll(), Counts(saved=8))
         self.assertEqual(self.rows("raw"), want)
         self.assertEqual(self.rows("problem"), [(None,)] * 8)
-        self.assertEqual((self.files(), len(self.files("done"))), ([], 8))
+        self.assertEqual(self.files(), [])
 
     def test_same_alert_stays_one_row(self):
         for name in ("1.json", "1.json", "2.json"):
@@ -208,7 +209,7 @@ class IngestTest(unittest.TestCase):
 
         with mock.patch.object(self.store, "add_event", add):
             self.assertEqual(self.ingestor.poll(), Counts(saved=1, bad=2))
-        self.assertEqual((self.files("error"), self.files("done")), (["a.json", "b.json"], ["c.json"]))
+        self.assertEqual((self.files("error"), self.files()), (["a.json", "b.json"], []))
 
     def test_error_while_extracting_is_saved(self):
         raws = [self.put({**load("102002"), "id": f"1.{n}"}, f"{n}.json") for n in "123"]
@@ -253,9 +254,9 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.ingestor.poll(), Counts(skipped=1))
         self.assertEqual(len(self.files()), 3)
 
-    def test_stopped_after_save_before_move(self):
+    def test_stopped_after_save_before_delete(self):
         self.put(load("102002"))
-        with mock.patch.object(ingest, "_move", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(Path, "unlink", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.ingestor.poll()
         self.reopen()
         self.assertEqual((len(self.rows()), len(self.files())), (1, 1))
@@ -280,9 +281,9 @@ class IngestTest(unittest.TestCase):
         self.store.db.execute("PRAGMA query_only = OFF")
         self.assertEqual(self.ingestor.poll(), Counts(saved=1))
 
-    def test_move_error_leaves_file(self):
+    def test_delete_error_leaves_file(self):
         self.put(load("102002"))
-        with mock.patch.object(ingest, "_move", side_effect=PermissionError):
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError):
             self.assertEqual(self.ingestor.poll(), Counts(saved=1, skipped=1))
         self.assertEqual(self.ingestor.poll(), Counts(duplicate=1))
         self.assertEqual((len(self.rows()), self.files()), (1, []))
@@ -303,32 +304,33 @@ class CommandTest(unittest.TestCase):
             env = {**os.environ, "PYTHONPATH": str(Path(ingest.__file__).parents[1])}
             alert, sent, killed_midway = load("102002"), {}, 0
 
-            def done():
-                return list((inbox / "done").glob("*.json"))
+            def left():
+                return list(inbox.glob("*.json"))
 
             for _ in range(4):
                 for n in range(len(sent), len(sent) + 100):
                     alert["id"] = f"1767574800.{n}"
                     sent[alert["id"]] = json.dumps(alert).encode()
                     (inbox / f"1767574800.{n:012d}.json").write_bytes(sent[alert["id"]])
-                goal, deadline = len(done()) + 10, time.monotonic() + 20
+                goal, deadline = len(left()) - 10, time.monotonic() + 20
                 p = subprocess.Popen(cmd, env=env, stderr=subprocess.DEVNULL)
                 try:
-                    while len(done()) < goal:  # 몇 건 처리하는 것을 본 뒤에 끝낸다
+                    while len(left()) > goal:  # 몇 건 처리하는 것을 본 뒤에 끝낸다
                         self.assertLess(time.monotonic(), deadline, "엔진이 경보를 처리하지 않음")
                         time.sleep(0.005)
                 finally:
                     p.kill()
                     p.wait()
-                killed_midway += any(inbox.glob("*.json"))
+                if os.name == "posix":  # 강제로 끝낸 것이 맞는지 본다. 엔진이 스스로 꺼졌다면 버그다
+                    self.assertEqual(p.returncode, -signal.SIGKILL)
+                killed_midway += bool(left())
             self.assertGreater(killed_midway, 0)
             subprocess.run([*cmd, "--once"], env=env, check=True, capture_output=True)
             con = sqlite3.connect(db)
             rows = con.execute("SELECT alert_id, raw FROM events").fetchall()
             con.close()
             self.assertEqual((len(rows), dict(rows)), (len(sent), sent))
-            self.assertEqual(sorted(p.read_bytes() for p in done()), sorted(sent.values()))
-            self.assertEqual(list(inbox.glob("*.json")), [])
+            self.assertEqual(left(), [])
 
 
 if __name__ == "__main__":
