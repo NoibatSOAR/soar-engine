@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -108,6 +109,21 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(extract(a)["occurred_at"], "2026-01-05T01:00:01.123Z")
         a["full_log"] = 'x [05/Jan/2026:10:09:00 +0900] "'
         self.assertIsNone(extract(a)["occurred_at"])
+
+    def test_clock_gap_is_reported(self):
+        a = load("100001")  # 웹 서버만 UTC로 찍으면 로그가 9시간 이르다
+        a["full_log"] = a["full_log"].replace("10:00:01.123456", "01:00:01.123456", 1)
+        got = extract(a)
+        self.assertEqual(got["occurred_at"], "2026-01-04T16:00:01.123Z")
+        self.assertEqual(got["problem"], "로그와 경보의 시각이 5분 넘게 다름")
+        a = load("102002")
+        a["data"]["ts"] = "2026-01-05T09:55:06+09:00"  # 4분 59.5초 늦게 난 경보
+        self.assertIsNone(extract(a)["problem"])
+        for ms in (300_000, 300_001):  # 정확히 5분까지는 적지 않는다. 로그가 이르든 늦든 같다
+            for gap in (timedelta(milliseconds=ms), -timedelta(milliseconds=ms)):
+                with self.subTest(gap=gap):
+                    a["data"]["ts"] = (datetime.fromisoformat(a["timestamp"]) - gap).isoformat()
+                    self.assertEqual(extract(a)["problem"] is not None, ms > 300_000)
 
     def test_time_out_of_range(self):
         a = load("102002")

@@ -13,7 +13,7 @@ import re
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
 from soar_engine.store import Store
@@ -21,6 +21,8 @@ from soar_engine.store import Store
 log = logging.getLogger("soar_engine.ingest")
 
 MAX_BYTES = 1024 * 1024  # Wazuh 경보는 보통 몇 KB다. 이보다 큰 파일은 읽지 않고 error로 옮긴다
+
+CLOCK_GAP = timedelta(minutes=5)  # 로그와 경보의 시각이 이보다 다르면 서버의 시계나 시간대를 의심한다
 
 # Wazuh 룰 번호 → 갈래. 여기 없는 번호도 저장하고 갈래를 unknown으로 둔다
 KINDS = {
@@ -70,7 +72,7 @@ def parse(raw: bytes) -> dict:
 
 
 def extract(alert: dict) -> dict:
-    """경보에서 판단에 쓸 값을 뽑는다. 못 뽑은 값은 None으로 두고 이유를 problem에 적는다."""
+    """경보에서 판단에 쓸 값을 뽑는다. 못 뽑은 값은 None으로 두고, 그 이유나 믿기 어려운 점을 problem에 적는다."""
     rule_id = str(alert["rule"]["id"])
     kind = KINDS.get(rule_id, "unknown")
     data = alert.get("data")
@@ -80,12 +82,14 @@ def extract(alert: dict) -> dict:
     problems = []
 
     alerted = _iso_time(alert.get("timestamp"))
-    occurred_at = _utc(_log_time(kind, data, full_log, alerted.tzinfo if alerted else None))
-    alerted_at = _utc(alerted)
+    occurred = _log_time(kind, data, full_log, alerted.tzinfo if alerted else None)
+    occurred_at, alerted_at = _utc(occurred), _utc(alerted)
     if not alerted_at:
         problems.append("경보 시각 없음")
     if not occurred_at:
         problems.append("로그 시각 없음")
+    if occurred_at and alerted_at and abs(alerted - occurred) > CLOCK_GAP:
+        problems.append("로그와 경보의 시각이 5분 넘게 다름")
 
     out = {
         "alert_id": alert["id"],
@@ -179,7 +183,7 @@ class Ingestor:
             counts.saved += 1
             log.info("저장: 경보 %s, 룰 %s, %s", event["alert_id"], event["rule_id"], event["kind"])
             if event["problem"]:
-                log.warning("값을 못 뽑음: 경보 %s (%s)", event["alert_id"], event["problem"])
+                log.warning("값을 확인할 경보: %s (%s)", event["alert_id"], event["problem"])
             _move(path, self.done)
         elif self.store.raw_of(event["alert_id"]).rstrip() == raw.rstrip():
             _move(path, self.done)
