@@ -174,6 +174,9 @@ class Ingestor:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode):
             raise OSError("보통 파일이 아님")
+        if info.st_uid != os.stat(self.inbox).st_uid:
+            # 폴더의 주인(Wazuh)이 놓은 파일이 아니다. 저장하면 같은 id의 진짜 경보가 밀려난다
+            raise OSError("경보를 놓는 계정의 파일이 아님")
         try:
             if info.st_size > MAX_BYTES:
                 raise BadAlert(f"너무 큼: {info.st_size}바이트")

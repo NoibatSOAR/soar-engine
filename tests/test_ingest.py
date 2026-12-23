@@ -264,6 +264,18 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.ingestor.poll(), Counts(skipped=1))
         self.assertEqual(len(self.files()), 3)
 
+    def test_file_from_another_account_is_not_saved(self):
+        self.put(load("102002"))
+        real = os.stat
+
+        def other_owner(path, **kw):  # 폴더의 주인만 다른 계정인 것으로 본다
+            return mock.Mock(st_uid=-1) if path == self.inbox else real(path, **kw)
+
+        with mock.patch.object(os, "stat", other_owner):
+            self.assertEqual(self.ingestor.poll(), Counts(skipped=1))
+        self.assertEqual((self.rows(), len(self.files()), self.files("error")), ([], 1, []))
+        self.assertEqual(self.ingestor.poll(), Counts(saved=1))
+
     def test_stopped_after_save_before_delete(self):
         self.put(load("102002"))
         with mock.patch.object(Path, "unlink", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
