@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS events (
     actor        TEXT,                               -- 화면에서 정지를 푼 사람
     src_ip       TEXT,
     room         TEXT,
+    allowed      INTEGER,                            -- 메신저 서버가 요청을 받아 줬으면 1, 거절했으면 0
+    returned     INTEGER,                            -- 메신저 서버가 실제로 내준 대화 수
     request_id   TEXT,                               -- 웹 방화벽의 요청 식별자
     occurred_at  TEXT,                               -- 로그에 찍힌 시각 (한국 시간)
     alerted_at   TEXT,                               -- Wazuh가 경보를 낸 시각 (한국 시간)
@@ -26,7 +28,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 COLUMNS = (
     "alert_id", "rule_id", "kind", "target_type", "target_value", "actor", "src_ip", "room",
-    "request_id", "occurred_at", "alerted_at", "received_at", "problem", "file_name", "raw",
+    "allowed", "returned", "request_id", "occurred_at", "alerted_at", "received_at", "problem", "file_name", "raw",
 )  # fmt: skip
 
 

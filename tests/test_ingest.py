@@ -47,6 +47,19 @@ class ExtractTest(unittest.TestCase):
         self.check("102003", target_value="user1", room="r1")  # 적힌 이름 user2가 아니라 로그인한 계정
         self.check("102050", target_value="user1", room="r5", occurred_at="2026-01-05T10:00:07.200+09:00")
 
+    def test_messenger_result(self):
+        self.check("102002", allowed=1, returned=20)  # 대화가 나갔다
+        self.check("102050", allowed=0, returned=0)  # 서버가 거절했다. 0은 값이 없는 것과 다르다
+        self.check("102003", allowed=1, returned=None)  # 대화를 달라는 요청이 아니다
+        self.check("102005", allowed=None, returned=None)
+        for bad in ("null", "", "-1", "1.5", "9" * 30, ["20"]):  # 못 읽으면 비워 두고, 정지할 계정은 그대로 뽑는다
+            with self.subTest(bad=bad):
+                a = load("102002")
+                a["data"].update(allowed=bad, returned=bad)
+                got = extract(a)
+                self.assertEqual((got["allowed"], got["returned"]), (None, None))
+                self.assertEqual((got["target_value"], got["problem"]), ("user1", None))
+
     def test_screen_release_swaps_fields(self):
         self.check("102005", kind="screen_release", target_value="user1", actor="admin1", src_ip="192.0.2.10")
 
@@ -167,6 +180,8 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.ingestor.poll(), Counts(saved=8))
         self.assertEqual(self.rows("raw"), want)
         self.assertEqual(self.rows("problem"), [(None,)] * 8)
+        messenger = [(1, None), (1, 20), (1, None), (None, None), (0, 0)]  # 102001, 102002, 102003, 102005, 102050
+        self.assertEqual(self.rows("allowed, returned"), [(None, None)] * 3 + messenger)
         self.assertEqual(self.files(), [])
 
     def test_times_are_saved_in_korean_time(self):

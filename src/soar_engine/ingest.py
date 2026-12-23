@@ -102,6 +102,8 @@ def extract(alert: dict) -> dict:
         "actor": None,
         "src_ip": _text(data.get("srcip")) or _text(data.get("src_ip")),
         "room": None,
+        "allowed": None,
+        "returned": None,
         "request_id": None,
         "occurred_at": occurred_at,
         "alerted_at": alerted_at,
@@ -121,6 +123,9 @@ def extract(alert: dict) -> dict:
         out["target_type"] = "account"
         out["target_value"] = _name(data.get("dstuser"), full_log, "user")
         out["room"] = _name(data.get("room"), full_log, "room")
+        # 정지할지 정하는 데는 쓰지 않는다. 대화가 실제로 나갔는지 볼 때 쓴다
+        out["allowed"] = {"true": 1, "false": 0}.get(_text(data.get("allowed")))
+        out["returned"] = _count(data.get("returned"))
         if "dstuser" not in data:  # 로그인하지 않은 접속에도 이 칸은 있다. 값이 null일 뿐이다
             problems.append("계정 칸 없음")
         if rule_id != "102001" and "room" not in data:  # 102001 로그에는 원래 방 칸이 없다
@@ -237,6 +242,11 @@ def _name(value: object, full_log: str, key: str) -> str | None:
         except (ValueError, KeyError, TypeError, RecursionError):
             return None
     return _text(value)
+
+
+def _count(value: object) -> int | None:
+    # 아홉 자리까지만 받는다. 너무 큰 수는 SQLite에 넣을 수 없어 경보가 통째로 저장되지 않는다
+    return int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}", value) else None
 
 
 def _ip(value: object) -> str | None:
