@@ -13,7 +13,7 @@ import re
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 from soar_engine.store import COLUMNS, Store
@@ -21,6 +21,8 @@ from soar_engine.store import COLUMNS, Store
 log = logging.getLogger("soar_engine.ingest")
 
 MAX_BYTES = 1024 * 1024  # Wazuh 경보는 보통 몇 KB다. 이보다 큰 파일은 읽지 않고 error로 옮긴다
+
+KST = timezone(timedelta(hours=9))  # DB의 시각은 모두 한국 시간. 서버와 Wazuh 경보도 한국 시간이라 그대로 견줄 수 있다
 
 CLOCK_GAP = timedelta(minutes=5)  # 로그와 경보의 시각이 이보다 다르면 서버의 시계나 시간대를 의심한다
 
@@ -83,7 +85,7 @@ def extract(alert: dict) -> dict:
 
     alerted = _iso_time(alert.get("timestamp"))
     occurred = _log_time(kind, data, full_log, alerted.tzinfo if alerted else None)
-    occurred_at, alerted_at = _utc(occurred), _utc(alerted)
+    occurred_at, alerted_at = _kst(occurred), _kst(alerted)
     if not alerted_at:
         problems.append("경보 시각 없음")
     if not occurred_at:
@@ -183,7 +185,7 @@ class Ingestor:
                 # 예상하지 못한 오류. 여기서 꺼지면 뒤의 경보가 모두 막히고 알림도 보낼 수 없다
                 log.exception("값을 뽑다가 오류: %s", path.name)
                 event = blank(alert, f"값을 뽑다가 오류: {type(e).__name__}")
-            event.update(raw=raw, file_name=path.name, received_at=_utc(datetime.now(UTC)))
+            event.update(raw=raw, file_name=path.name, received_at=_kst(datetime.now(KST)))
             new = self.store.add_event(event)
         except ValueError as e:
             # BadAlert와 DB에 넣을 수 없는 글자. 파일 하나 때문에 뒤의 경보가 막히지 않게 치우고 계속한다
@@ -266,11 +268,11 @@ def _log_time(kind: str, data: dict, full_log: str, local: tzinfo | None) -> dat
     return None
 
 
-def _utc(t: datetime | None) -> str | None:
-    """길이가 늘 같은 UTC 글자. 글자로 비교해도 시각 순서가 된다."""
+def _kst(t: datetime | None) -> str | None:
+    """길이가 늘 같은 한국 시간 글자. 끝이 모두 +09:00이라 글자로 비교해도 시각 순서가 된다."""
     if t is None:
         return None
     try:
-        return t.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        return t.astimezone(KST).isoformat(timespec="milliseconds")
     except OverflowError:
         return None

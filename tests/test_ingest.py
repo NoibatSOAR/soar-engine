@@ -30,22 +30,22 @@ class ExtractTest(unittest.TestCase):
     def test_waf(self):
         self.check(
             "100001", kind="waf", target_type="ip", target_value="198.51.100.7", src_ip="198.51.100.7",
-            request_id="TESTexample-id_0000000001", occurred_at="2026-01-05T01:00:01.123Z",
-            alerted_at="2026-01-05T01:00:01.500Z", problem=None,
+            request_id="TESTexample-id_0000000001", occurred_at="2026-01-05T10:00:01.123+09:00",
+            alerted_at="2026-01-05T10:00:01.500+09:00", problem=None,
         )  # fmt: skip
         self.check("100002", kind="waf", target_value="198.51.100.8", request_id="TESTexample@id00000000002")
 
     def test_admin_login(self):
         self.check(
             "100150", kind="admin_login", target_type="ip", target_value="198.51.100.9",
-            request_id=None, occurred_at="2026-01-05T01:00:03.000Z", problem=None,
+            request_id=None, occurred_at="2026-01-05T10:00:03.000+09:00", problem=None,
         )  # fmt: skip
 
     def test_messenger(self):
         self.check("102001", kind="messenger", target_type="account", target_value=None, problem=None)
         self.check("102002", target_value="user1", room="r9", src_ip="192.0.2.10", actor=None)
         self.check("102003", target_value="user1", room="r1")  # 적힌 이름 user2가 아니라 로그인한 계정
-        self.check("102050", target_value="user1", room="r5", occurred_at="2026-01-05T01:00:07.200Z")
+        self.check("102050", target_value="user1", room="r5", occurred_at="2026-01-05T10:00:07.200+09:00")
 
     def test_screen_release_swaps_fields(self):
         self.check("102005", kind="screen_release", target_value="user1", actor="admin1", src_ip="192.0.2.10")
@@ -98,7 +98,7 @@ class ExtractTest(unittest.TestCase):
     def test_forged_time_in_user_name(self):
         a = load("100150")
         a["full_log"] = a["full_log"].replace(" - - [", ' - x [01/Jan/2020:00:00:00 +0900] \\"GET [', 1)
-        self.assertEqual(extract(a)["occurred_at"], "2026-01-05T01:00:03.000Z")
+        self.assertEqual(extract(a)["occurred_at"], "2026-01-05T10:00:03.000+09:00")
 
     def test_time_is_read_only_from_its_own_place(self):
         a = load("102002")  # 시각이 없는 메신저 로그에 방 이름으로 넣은 시각
@@ -107,7 +107,7 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual((extract(a)["occurred_at"], extract(a)["problem"]), (None, "로그 시각 없음"))
         a = load("100001")
         a["data"]["ts"] = "2026-01-05T09:00:00+09:00"
-        self.assertEqual(extract(a)["occurred_at"], "2026-01-05T01:00:01.123Z")
+        self.assertEqual(extract(a)["occurred_at"], "2026-01-05T10:00:01.123+09:00")
         a["full_log"] = 'x [05/Jan/2026:10:09:00 +0900] "'
         self.assertIsNone(extract(a)["occurred_at"])
 
@@ -115,7 +115,7 @@ class ExtractTest(unittest.TestCase):
         a = load("100001")  # 웹 서버만 UTC로 찍으면 로그가 9시간 이르다
         a["full_log"] = a["full_log"].replace("10:00:01.123456", "01:00:01.123456", 1)
         got = extract(a)
-        self.assertEqual(got["occurred_at"], "2026-01-04T16:00:01.123Z")
+        self.assertEqual(got["occurred_at"], "2026-01-05T01:00:01.123+09:00")
         self.assertEqual(got["problem"], "로그와 경보의 시각이 5분 넘게 다름")
         a = load("102002")
         a["data"]["ts"] = "2026-01-05T09:55:06+09:00"  # 4분 59.5초 늦게 난 경보
@@ -168,6 +168,16 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.rows("raw"), want)
         self.assertEqual(self.rows("problem"), [(None,)] * 8)
         self.assertEqual(self.files(), [])
+
+    def test_times_are_saved_in_korean_time(self):
+        a = load("102002")  # 다른 시간대로 온 시각도 같은 순간의 한국 시간이 된다. 여기서는 날짜도 넘어간다
+        a["timestamp"], a["data"]["ts"] = "2026-01-05T16:00:05.500Z", "2026-01-05T16:00:05.200Z"
+        self.put(a, "1.json")
+        self.ingestor.poll()
+        [(occurred, alerted, received)] = self.rows("occurred_at, alerted_at, received_at")
+        self.assertEqual((occurred, alerted), ("2026-01-06T01:00:05.200+09:00", "2026-01-06T01:00:05.500+09:00"))
+        self.assertTrue(received.endswith("+09:00"))
+        self.assertLess(abs(datetime.now().astimezone() - datetime.fromisoformat(received)), timedelta(minutes=1))
 
     def test_same_alert_stays_one_row(self):
         for name in ("1.json", "1.json", "2.json"):

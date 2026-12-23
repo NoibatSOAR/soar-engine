@@ -15,9 +15,9 @@ CREATE TABLE IF NOT EXISTS events (
     src_ip       TEXT,
     room         TEXT,
     request_id   TEXT,                               -- 웹 방화벽의 요청 식별자
-    occurred_at  TEXT,                               -- 로그에 찍힌 시각 (UTC)
-    alerted_at   TEXT,                               -- Wazuh가 경보를 낸 시각 (UTC)
-    received_at  TEXT NOT NULL,                      -- 엔진이 저장한 시각 (UTC)
+    occurred_at  TEXT,                               -- 로그에 찍힌 시각 (한국 시간)
+    alerted_at   TEXT,                               -- Wazuh가 경보를 낸 시각 (한국 시간)
+    received_at  TEXT NOT NULL,                      -- 엔진이 저장한 시각 (한국 시간)
     problem      TEXT,                               -- 값을 못 뽑았거나 믿기 어려운 이유
     file_name    TEXT NOT NULL,
     raw          BLOB NOT NULL                       -- 받은 바이트 그대로
