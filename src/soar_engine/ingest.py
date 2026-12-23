@@ -115,6 +115,10 @@ def extract(alert: dict) -> dict:
         out["target_type"] = "account"
         out["target_value"] = _name(data.get("dstuser"), full_log, "user")
         out["room"] = _name(data.get("room"), full_log, "room")
+        if "dstuser" not in data:  # 로그인하지 않은 접속에도 이 칸은 있다. 값이 null일 뿐이다
+            problems.append("계정 칸 없음")
+        if rule_id != "102001" and "room" not in data:  # 102001 로그에는 원래 방 칸이 없다
+            problems.append("방 칸 없음")
     if kind == "screen_release":
         # 이 룰만 칸의 뜻이 다르다. target이 풀린 계정이고 dstuser는 푼 사람이다
         out["target_type"] = "account"
@@ -122,6 +126,8 @@ def extract(alert: dict) -> dict:
         out["actor"] = _name(data.get("dstuser"), full_log, "user")
         if not out["target_value"]:
             problems.append("풀린 계정 없음")
+        if not out["actor"]:
+            problems.append("푼 사람 없음")
     out["problem"] = ", ".join(problems) or None
     return out
 

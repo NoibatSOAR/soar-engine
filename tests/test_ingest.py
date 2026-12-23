@@ -48,6 +48,24 @@ class ExtractTest(unittest.TestCase):
     def test_screen_release_swaps_fields(self):
         self.check("102005", kind="screen_release", target_value="user1", actor="admin1", src_ip="192.0.2.10")
 
+    def test_missing_fields_are_reported(self):
+        for rule, field, want in (
+            ("102001", "dstuser", "계정 칸 없음"), ("102002", "dstuser", "계정 칸 없음"), ("102002", "room", "방 칸 없음"),
+            ("102005", "target", "풀린 계정 없음"), ("102005", "dstuser", "푼 사람 없음"),
+        ):  # fmt: skip
+            with self.subTest(rule=rule, field=field):
+                a = load(rule)
+                del a["data"][field]
+                self.assertEqual(extract(a)["problem"], want)
+        a = load("102003")
+        del a["data"]["dstuser"], a["data"]["room"]
+        self.assertEqual(extract(a)["problem"], "계정 칸 없음, 방 칸 없음")
+        a = load("102002")  # 로그인하지 않은 접속. 칸은 있고 값만 null이라 이유를 적지 않는다
+        a["data"].update(dstuser="null", room="null")
+        a["full_log"] = a["full_log"].replace('"user":"user1"', '"user":null').replace('"room":"r9"', '"room":null')
+        got = extract(a)
+        self.assertEqual((got["target_value"], got["room"], got["problem"]), (None, None, None))
+
     def test_account_really_named_null(self):
         a = load("102002")
         a["data"]["dstuser"] = "null"
