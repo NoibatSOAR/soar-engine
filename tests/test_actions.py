@@ -445,6 +445,19 @@ class AlreadyTest(ActBase):
         self.assertEqual(self.again(1), ("act", "rule"))
         self.assertEqual([a["state"] for a in self.rows("actions")], ["failed", "active"])
 
+    def test_status_settles_between_judging_and_reading(self):
+        """판단한 뒤 읽기 전에 status가 조치됨으로 확정하면, 확인하기 전의 경보를 "조치 뒤에도 계속됨"으로 알리지 않는다."""
+        self.unknown("block")
+        real = self.book._look
+
+        def raced(event, v):
+            if self.action()["state"] == "unknown":
+                self.book.settle(self.action(), 1)
+            return real(event, v)
+
+        with mock.patch.object(self.book, "_look", raced):
+            self.assertEqual(self.again(-1), ("record", "already"))
+
     def test_release_begins_after_judging(self):
         """화면 해제로 판단한 뒤 저장하기 전에 해제 명령이 시작되면 그 조치를 닫지 않는다."""
         real = self.book._write

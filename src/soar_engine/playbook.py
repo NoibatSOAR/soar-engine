@@ -74,7 +74,7 @@ class Verdict:
     alert_ids: tuple[str, ...] = ()  # 비우면 판단한 경보 하나
     first_at: str | None = None
     closes: str = ""  # 걸려 있는 조치를 풀린 것으로 닫는다. screen은 관리자 화면, outside는 그 밖에서 풀림
-    closing: dict | None = None  # 판단할 때 읽은, 닫을 조치
+    closing: dict | None = None  # 판단할 때 읽은, 걸려 있는 조치. closes가 있으면 이것을 닫는다
 
 
 def time_of(event: dict) -> datetime | None:
@@ -130,7 +130,7 @@ def judge(event: dict, policy: Policy, facts: Facts, now: datetime) -> Verdict:
         return Verdict("notify", "exempt", detail, **evidence)
     if facts.open:
         outcome, detail = _already(facts.open, policy, at, now)
-        return Verdict(outcome, "already", detail, **evidence)
+        return Verdict(outcome, "already", detail, closing=facts.open, **evidence)
     if facts.would:
         return Verdict("record", "already", f"A-{facts.would['action_id']} 했을 것", **evidence)
     if event["target_type"] == "ip" and facts.blocked_ips >= policy.ip_max_active:
@@ -317,12 +317,9 @@ class Playbook:
 
     def _look(self, event: dict, v: Verdict) -> Verdict | None:
         """걸려 있는 조치의 실제 상태를 읽어 판단 v를 끝맺는다. None이면 기록이 바뀌었으니 다시 판단하라는 뜻이다."""
-        a = self.store.open_action(event["target_type"], event["target_value"])
-        if not a:
+        a, name = v.closing, f"A-{v.closing['action_id']}"
+        if self.store.get_action(name) != a:
             return None
-        name = f"A-{a['action_id']}"
-        if a["state"] == "releasing" and not _overdue(a):
-            return None  # 방금 해제 명령이 시작됐다. 결과는 그 명령이 적는다
         if a["state"] != "active":
             if self.settle(a, 1) or self.store.get_action(name) != a:  # 내가 못 바꿨어도 noibatctl이 먼저 확정했을 수 있다
                 return None
@@ -333,7 +330,7 @@ class Playbook:
             self._effect_seen(a, found)
             return replace(v, outcome="notify", reason="still_after", detail=name)
         if found.status == "absent":
-            return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside", closing=a)
+            return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside")
         return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {found.error or '읽지 못함'}")
 
     def recover(self) -> None:
