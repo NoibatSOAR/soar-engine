@@ -85,6 +85,18 @@ class ReplayTest(CommandBase):
         db.close()
         self.assertRegex(self.replay()[1], r"102002 +would_act +rule +1")
 
+    def test_result_someone_else_made_is_kept(self):
+        """원본을 읽는 사이에 다른 사람이 같은 이름으로 결과를 만들어도 지우거나 섞지 않는다."""
+        real = cli._claim
+
+        def raced(path):
+            path.write_bytes(b"theirs")
+            return real(path)
+
+        with mock.patch.object(cli, "_claim", raced):
+            self.assertIn("이미 있는 파일", self.replay()[2])
+        self.assertEqual(self.out.read_bytes(), b"theirs")
+
     def test_since(self):
         code, text, _ = self.replay("--since", "2026-01-05 10:00:30")
         self.assertEqual(code, 0)

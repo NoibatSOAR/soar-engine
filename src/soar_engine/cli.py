@@ -39,19 +39,19 @@ def replay(source: Path, out: Path, rules: policy.Policy, since: datetime | None
 
     "지금"을 Wazuh가 경보를 낸 시각으로 두고 관찰 모드로만 판단한다. 밖으로 요청을 보내는 코드는 부르지 않는다.
     """
-    if out.exists():
-        raise Failed(f"이미 있는 파일에는 쓰지 않음: {out}")
     with_wal = source.with_name(source.name + "-wal")
     if with_wal.exists() and with_wal.stat().st_size:
         raise Failed(f"엔진이 쓰고 있는 DB로 보임({with_wal.name}이 있음). 내보낸 사본을 써야 함")
     # immutable로 열면 SQLite가 원본 옆에 파일을 만들지 않는다. 증거로 적은 해시가 그대로 남는다
     src = sqlite3.connect(source.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
-    store = None
+    store, claimed = None, False
     try:
         columns = ", ".join(("seq", *COLUMNS))
         rows = src.execute(f"SELECT {columns} FROM events ORDER BY seq").fetchall()
         if not rows:
             raise Failed("원본에 경보가 없음")
+        _claim(out)
+        claimed = True
         store = Store(out)
         with store.db:
             marks = ", ".join("?" * (len(COLUMNS) + 1))
@@ -67,10 +67,19 @@ def replay(source: Path, out: Path, rules: policy.Policy, since: datetime | None
     except BaseException:
         if store:
             store.close()
+        if claimed:  # 남이 만든 파일은 지우지 않는다
             _remove(out)
         raise
     finally:
         src.close()
+
+
+def _claim(path: Path) -> None:
+    """새 파일을 만들어 이름을 차지한다. 이미 있으면 Failed. 같은 이름으로 둘이 시작해도 하나만 계속한다."""
+    try:
+        path.open("x").close()
+    except FileExistsError:
+        raise Failed(f"이미 있는 파일에는 쓰지 않음: {path}") from None
 
 
 def _remove(db: Path) -> None:
@@ -195,13 +204,12 @@ def _export(args: argparse.Namespace) -> None:
     open_store(args.db).close()
     out = args.to / f"engine-{datetime.now(KST):%Y%m%d-%H%M}.db"
     digest = out.with_name(out.name + ".sha256")
+    _claim(digest)
     try:
-        digest.open("x").close()  # 같은 분에 두 명이 내보내면 이 파일을 먼저 만든 쪽만 계속한다
-    except FileExistsError:
-        raise Failed(f"이미 있는 파일에는 쓰지 않음: {out}") from None
-    if out.exists():
+        _claim(out)  # SQLite는 빈 파일에는 내보낸다
+    except BaseException:
         digest.unlink()
-        raise Failed(f"이미 있는 파일에는 쓰지 않음: {out}")
+        raise
     try:
         con = sqlite3.connect(args.db, timeout=5)
         try:
