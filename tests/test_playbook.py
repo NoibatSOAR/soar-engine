@@ -309,24 +309,25 @@ class StateTest(Base):
         self.put_action("active", IP2)
 
     def test_change_only_from_expected_state(self):
-        a = self.put_action("planned")
-        self.assertTrue(self.store.change_state(a, "planned", "requested"))
-        self.assertFalse(self.store.change_state(a, "planned", "requested"))
+        self.put_action("planned")
+        a = self.store.get_action("A-1")
+        self.assertTrue(self.store.change_state(a, "requested"))
+        self.assertFalse(self.store.change_state(a, "requested"))
         with self.assertRaises(ValueError):
-            self.store.change_state(a, "requested", "released")
-        self.assertEqual([t["what"] for t in self.rows("timeline", where=f"action_id = {a}")], ["requested"])
+            self.store.change_state(self.store.get_action("A-1"), "released")
+        self.assertEqual([t["what"] for t in self.rows("timeline", where="action_id = 1")], ["requested"])
 
     def test_changed_by_another_program_is_judged_again(self):
         """판단하는 사이에 해제 명령이 상태를 바꾸면, 저장하지 않고 새 상태로 다시 판단한다."""
         now = datetime.now(KST)
-        a = self.put_action("active", "user1", "account", at=now)
+        self.put_action("active", "user1", "account", at=now)
         self.add("102005", "user1", now + timedelta(seconds=1), actor="admin1")
         real, calls = self.store.save_decision, []
 
         def raced(*args):
             if not calls:
                 calls.append(1)
-                self.store.change_state(a, "active", "releasing", releasing_at=stamp())
+                self.store.begin_release("A-1", "팀원", "test")
             return real(*args)
 
         with mock.patch.object(self.store, "save_decision", raced):

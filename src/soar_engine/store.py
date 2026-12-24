@@ -1,7 +1,7 @@
 """SQLite 저장. 받은 경보(events), 테스트 실행, 판단, 조치, 일어난 일, 보낼 알림을 다룬다.
 
 DB의 시각은 모두 한국 시간이고 길이가 같아 글자로 견주어도 순서가 맞다.
-조치의 상태는 change_state로만 바꾼다. 지금 상태가 예상과 같을 때만 바뀌므로
+조치의 상태는 change_state로만 바꾼다. 읽어 둔 조치가 그 뒤로 바뀌지 않았을 때만 바꾸므로
 엔진과 noibatctl이 같은 조치를 동시에 건드려도 하나만 성공한다.
 """
 
@@ -301,7 +301,7 @@ class Store:
     ) -> int | None:
         """판단 한 건을 저장한다. 같이 남아야 하는 알림, 조치 기록, 닫을 조치도 한 번에 저장한다.
 
-        close는 (조치 번호, 지금 상태, 바꿀 칸들)이고 상태를 released로 바꾼다. 새 조치 번호를 돌려준다.
+        close는 (읽어 둔 조치, 바꿀 칸들)이고 상태를 released로 바꾼다. 새 조치 번호를 돌려준다.
         """
         with self.db:
             action_id = None
@@ -311,11 +311,10 @@ class Store:
                     "timeline", {"at": decision["decided_at"], "what": action["state"], "action_id": action_id}
                 )
             if close:
-                target, state, fields = close
-                if self._move(target, state, "released", decision["decided_at"], **fields):
-                    action_id = target
-                else:  # 그 사이에 noibatctl이 바꿨다. 이 경보는 새 상태로 다시 판단한다
-                    raise StateChanged(target)
+                old, fields = close
+                action_id = old["action_id"]
+                if not self._move(old, "released", decision["decided_at"], **fields):
+                    raise StateChanged(action_id)  # 그 사이에 noibatctl이 바꿨다. 새 상태로 다시 판단한다
             self._insert(
                 "decisions",
                 decision | {"alert_ids": json.dumps(decision["alert_ids"]), "action_id": action_id},
@@ -324,10 +323,10 @@ class Store:
                 self._insert("notices", notice | {"action_id": action_id})
         return action_id
 
-    def change_state(self, action_id: int, state: str, to: str, notice: dict | None = None, **fields: object) -> bool:
-        """지금 상태가 state일 때만 to로 바꾼다. 바꿨으면 True. 알림이 있으면 같이 저장한다."""
+    def change_state(self, a: dict, to: str, notice: dict | None = None, **fields: object) -> bool:
+        """읽어 둔 조치 a가 그대로일 때만 to로 바꾼다. 바꿨으면 True. 알림이 있으면 같이 저장한다."""
         with self.db:
-            moved = self._move(action_id, state, to, stamp(), **fields)
+            moved = self._move(a, to, stamp(), **fields)
             if moved and notice:
                 self._insert("notices", notice)
         return moved
@@ -344,11 +343,13 @@ class Store:
 
     def begin_release(self, ref: str, by: str, reason: str) -> bool:
         """해제를 요청하기 직전에 적는다. 걸려 있는 조치(active, unknown)가 아니면 바꾸지 않고 False."""
+        if not by.strip() or not reason.strip():
+            raise ValueError("푼 사람과 이유가 있어야 함")
         a = self.get_action(ref)
         if not a or a["state"] not in ("active", "unknown"):
             return False
         return self.change_state(
-            a["action_id"], a["state"], "releasing", releasing_at=stamp(), release_from=a["state"],
+            a, "releasing", releasing_at=stamp(), release_from=a["state"],
             release_path="command", released_by=by, release_reason=reason,
         )  # fmt: skip
 
@@ -366,28 +367,35 @@ class Store:
             note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
         elif result.status == "refused":
             to = a["release_from"]
-            fields = NOT_RELEASED if to == "active" else {"releasing_at": None}
+            # 앞선 해제도 결과를 모르면 누가 풀었는지 남겨 둔다
+            fields = {"releasing_at": None} if a["doing"] == "release" else NOT_RELEASED | {"doing": a["doing"]}
             why = result.error or "거절됨"
             note = action_notice(a, "release_failed", "release", f"[해제 실패] {{}} 하지 못했습니다. {why}")
         else:
             to, fields = "unknown", {"doing": "release"}
             note = unsure_notice(a, "release", result.error)
-        self.change_state(a["action_id"], "releasing", to, note, error=result.error, **fields)
+        self.change_state(a, to, note, error=result.error, **fields)
         return self.get_action(ref)["state"]
 
-    def _move(self, action_id: int, state: str, to: str, at: str, **fields: object) -> bool:
+    def _move(self, a: dict, to: str, at: str, **fields: object) -> bool:
+        action_id, state = a["action_id"], a["state"]
         if to not in MOVES.get(state, ()):
             raise ValueError(f"조치의 상태를 {state}에서 {to}로 바꿀 수 없음")
         sets = "".join(f", {k} = :{k}" for k in fields)
+        # 결과 불명 → 해제 → 결과 불명처럼 같은 상태로 돌아올 수 있어 해제를 시작한 시각도 본다
         cur = self.db.execute(
-            f"UPDATE actions SET state = :to_{sets} WHERE action_id = :id_ AND state = :from_",
-            fields | {"to_": to, "id_": action_id, "from_": state},
+            f"UPDATE actions SET state = :to_{sets}"
+            " WHERE action_id = :id_ AND state = :from_ AND releasing_at IS :releasing_",
+            fields | {"to_": to, "id_": action_id, "from_": state, "releasing_": a["releasing_at"]},
         )
         if cur.rowcount != 1:
             return False
+        detail = fields.get("error")
+        if to == "releasing":  # 두 번 넘게 시도하면 조치에는 마지막 것만 남으므로 여기에도 적는다
+            detail = f"{fields.get('released_by')}, {fields.get('release_reason')}"
         self._insert(
             "timeline",
-            {"at": at, "what": to, "action_id": action_id, "from_state": state, "detail": fields.get("error")},
+            {"at": at, "what": to, "action_id": action_id, "from_state": state, "detail": detail},
         )
         return True
 

@@ -151,7 +151,8 @@ def _read_back(book: Playbook, a: dict) -> str:
     """실제 상태를 한 번 읽고, 표에 적을 말을 돌려준다."""
     if a["state"] == "active":
         found = book.confirm(a)
-        return {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음"}.get(found, "확인하지 못함")
+        says = {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음", "changed": "읽는 사이에 바뀜"}
+        return says.get(found, "확인하지 못함")
     before = STATES[a["state"]]
     changed = book.settle(a, 1) and book.store.get_action(f"A-{a['action_id']}")["state"] != "unknown"
     return f"방금 확인함({before}이었음)" if changed else "확인하지 못함"

@@ -73,6 +73,7 @@ class Verdict:
     alert_ids: tuple[str, ...] = ()  # 비우면 판단한 경보 하나
     first_at: str | None = None
     closes: str = ""  # 걸려 있는 조치를 풀린 것으로 닫는다. screen은 관리자 화면, outside는 그 밖에서 풀림
+    closing: dict | None = None  # 판단할 때 읽은, 닫을 조치
 
 
 def time_of(event: dict) -> datetime | None:
@@ -150,7 +151,7 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
         return Verdict("record", "screen_release", f"엔진이 정지한 계정이 아님. {who}")
     if at is None or action["state"] not in ("active", "unknown") or at <= _time(action["requested_at"]):
         return Verdict("record", "screen_release", f"A-{action['action_id']}과 맞지 않음. {who}")
-    return Verdict("notify", "screen_release", who, closes="screen")
+    return Verdict("notify", "screen_release", who, closes="screen", closing=action)
 
 
 def _burst(facts: Facts, at: datetime, window: timedelta, count: int) -> list[tuple[str, str]]:
@@ -197,6 +198,11 @@ def _already(action: dict, policy: Policy, at: datetime, now: datetime) -> Verdi
 
 def _time(text: str) -> datetime:
     return datetime.fromisoformat(text)
+
+
+def _overdue(action: dict) -> bool:
+    """해제 명령이 끝났어야 할 시간이 지났는지."""
+    return datetime.now().astimezone() - _time(action["releasing_at"]) > RELEASE_WAIT
 
 
 def label(event: dict) -> str:
@@ -268,15 +274,13 @@ class Playbook:
 
         action = self._new_action(event, v, "planned", now)
         action |= {"rule_number": found.free_number, "before_state": found.status}
-        action_id = self._write(event, v, now, action)
-        self.store.change_state(action_id, "planned", "requested", requested_at=stamp())
+        ref = f"A-{self._write(event, v, now, action)}"
+        self.store.change_state(self.store.get_action(ref), "requested", requested_at=stamp())
         sent = call(module.block, target, found.free_number, broken="no_answer")
-        action = self.store.get_action(f"A-{action_id}")
+        action = self.store.get_action(ref)
         if sent.status == "refused":
             why = f"[실패] {{}} 하지 못했습니다. {sent.error or '거절됨'}"
-            self.store.change_state(
-                action_id, "requested", "failed", action_notice(action, "failed", "block", why), error=sent.error
-            )
+            self.store.change_state(action, "failed", action_notice(action, "failed", "block", why), error=sent.error)
         else:
             self.settle(action, self.policy.verify_attempts)
         return v.outcome, v.reason
@@ -287,6 +291,8 @@ class Playbook:
         if not a:
             return None
         name = f"A-{a['action_id']}"
+        if a["state"] == "releasing" and not _overdue(a):
+            return None  # 방금 해제 명령이 시작됐다. 결과는 그 명령이 적는다
         if a["state"] != "active":
             return None if self.settle(a, 1) else Verdict("notify", "state_unreadable", name)
         module = self.modules[a["target_type"]]
@@ -294,7 +300,7 @@ class Playbook:
         if found.status == "present":
             return Verdict("notify", "still_after", name)
         if found.status == "absent":
-            return Verdict("notify", "released_outside", name, closes="outside")
+            return Verdict("notify", "released_outside", name, closes="outside", closing=a)
         return Verdict("notify", "state_unreadable", f"{name}, {found.error or '읽지 못함'}")
 
     def recover(self) -> None:
@@ -303,27 +309,31 @@ class Playbook:
             if a["state"] == "releasing":  # 해제 명령이 아직 하고 있을 수 있다
                 if a["target_type"] not in self.modules:
                     continue
-                if datetime.now().astimezone() - _time(a["releasing_at"]) <= RELEASE_WAIT:
+                if not _overdue(a):
                     continue
             log.warning("끝나지 않은 조치를 확인함: A-%d, %s", a["action_id"], a["state"])
             self.settle(a, self.policy.verify_attempts)
 
     def confirm(self, a: dict) -> str:
-        """조치됨으로 적힌 조치가 실제로 걸려 있는지 읽는다. 풀려 있으면 기록을 닫고 알린다. 다시 걸지 않는다."""
+        """조치됨으로 적힌 조치가 실제로 걸려 있는지 읽는다. 풀려 있으면 기록을 닫고 알린다. 다시 걸지 않는다.
+
+        읽은 답을 돌려준다. 읽는 사이에 해제 명령이 기록을 바꿨으면 changed.
+        """
         found = call(self.modules[a["target_type"]].check, a["target_value"], a["rule_number"], broken="unreadable")
         if found.status == "absent":
             note = action_notice(a, "released_outside", "block", "[풀려 있음] 엔진 밖에서 {} 푼 것으로 보입니다.")
             fields = {"released_at": stamp(), "release_path": "outside"}
-            self.store.change_state(a["action_id"], "active", "released", note, **fields)
+            if not self.store.change_state(a, "released", note, **fields):
+                return "changed"
         return found.status
 
     def settle(self, a: dict, attempts: int) -> bool:
         """결과를 모르는 조치를 읽어서 확정한다. 상태가 바뀌었으면 True."""
-        state, action_id, change = a["state"], a["action_id"], self.store.change_state
+        state, change = a["state"], self.store.change_state
         if state == "planned":
             why = "요청 전에 꺼짐"
             note = action_notice(a, "failed", "block", f"[실패] {{}} 하지 못했습니다. {why}")
-            return change(action_id, state, "failed", note, error=why)
+            return change(a, "failed", note, error=why)
 
         doing = a["doing"] if state == "unknown" else "release" if state == "releasing" else "block"
         want = "present" if doing == "block" else "absent"
@@ -333,29 +343,29 @@ class Playbook:
             found = Result("unreadable", error="관찰 모드라 확인하지 않음")
 
         if state == "releasing":
-            return self.store.finish_release(f"A-{action_id}", found) != state
+            return self.store.finish_release(f"A-{a['action_id']}", found) != state
         if doing == "block" and found.status == "present":
             at = stamp()
             effect = {"effect_at": at} if found.cleared else {}
             note = self._active_notice(a, found)
-            return change(action_id, state, "active", note, confirmed_at=at, error=None, **effect)
+            return change(a, "active", note, confirmed_at=at, error=None, **effect)
         if state == "unknown" and doing == "release" and found.status == "present":
             note = action_notice(a, "release_failed", "release", "[해제 실패] {} 하였으나 아직 걸려 있습니다.")
             at = stamp()  # 정지를 확인하지 못한 채 해제를 요청했으면 걸린 것을 지금 처음 확인한 것이다
             seen = {"confirmed_at": a["confirmed_at"] or at}
             if found.cleared:
                 seen["effect_at"] = a["effect_at"] or at
-            return change(action_id, state, "active", note, **NOT_RELEASED, **seen)
+            return change(a, "active", note, **NOT_RELEASED, **seen)
         if state == "unknown" and doing == "release" and found.status == "absent":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
-            return change(action_id, state, "released", note, released_at=stamp())
+            return change(a, "released", note, released_at=stamp())
         if state == "unknown" and found.status == "absent":
             note = action_notice(a, "failed", "block", "[실패] {} 하였으나 걸려 있지 않습니다.")
-            return change(action_id, state, "failed", note)
+            return change(a, "failed", note)
         if state == "unknown":
             return False
         error = found.error or "다시 읽었으나 걸려 있지 않음"
-        return change(action_id, state, "unknown", unsure_notice(a, "block", error), doing="block", error=error)
+        return change(a, "unknown", unsure_notice(a, "block", error), doing="block", error=error)
 
     def _active_notice(self, a: dict, found: Result) -> dict:
         text = "[조치됨] {} 확인했습니다."
@@ -371,6 +381,8 @@ class Playbook:
         if not target:
             return Facts(start)
         observe, run_id = self.policy.mode == "observe", self.run["run_id"]
+        # 걸린 조치를 먼저 읽는다. 뒤에 읽으면 그 사이에 풀렸을 때 푼 시각을 모르는 채 앞선 경보로 다시 조치한다
+        found = self.store.open_action(kind, target)
         released = self.store.last_release(kind, target)
         requests = []
         if event["kind"] == "waf" and at:
@@ -379,7 +391,7 @@ class Playbook:
             run_start=start,
             released_at=_time(released) if released else None,
             requests=requests,
-            open=self.store.open_action(kind, target),
+            open=found,
             would=self.store.would_action(run_id, kind, target) if observe else None,
             blocked_ips=self.store.count_ip(run_id if observe else None),
             suspended=frozenset(self.store.suspended_in(run_id, count_would=observe)),
@@ -393,11 +405,8 @@ class Playbook:
     def _write(self, event: dict, v: Verdict, now: datetime, action: dict | None) -> int | None:
         close = None
         if v.closes:
-            old = self.store.open_action(event["target_type"], event["target_value"])
-            if not old:
-                raise StateChanged
             screen = v.closes == "screen"
-            close = (old["action_id"], old["state"], {
+            close = (v.closing, {
                 "released_at": stamp(time_of(event) if screen else None), "release_path": v.closes,
                 "released_by": event["actor"] if screen else None,
                 "release_reason": "false_positive_screen" if screen else None,
