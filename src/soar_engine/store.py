@@ -1,9 +1,34 @@
-"""SQLite 저장. 지금은 받은 경보(events)만 다룬다."""
+"""SQLite 저장. 받은 경보(events), 테스트 실행, 판단, 조치, 일어난 일, 보낼 알림을 다룬다.
 
+DB의 시각은 모두 한국 시간이고 길이가 같아 글자로 견주어도 순서가 맞다.
+조치의 상태는 change_state로만 바꾼다. 지금 상태가 예상과 같을 때만 바뀌므로
+엔진과 noibatctl이 같은 조치를 동시에 건드려도 하나만 성공한다.
+"""
+
+import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCHEMA = """
+KST = timezone(timedelta(hours=9))
+
+# 실제로 걸려 있거나 걸려 있을 수 있는 상태. 같은 대상에 하나만 있을 수 있다
+OPEN = ("planned", "requested", "active", "unknown", "releasing")
+
+# 바뀔 수 있는 길. would_act, failed, released는 끝난 상태다
+MOVES = {
+    "planned": {"requested", "failed"},
+    "requested": {"active", "failed", "unknown"},
+    "active": {"releasing", "released"},
+    "unknown": {"active", "failed", "releasing", "released"},
+    "releasing": {"active", "unknown", "released"},
+}
+
+_AT_SQL = "coalesce(occurred_at, alerted_at)"  # 경보가 난 시각
+_OPEN_SQL = ", ".join(f"'{s}'" for s in OPEN)
+
+SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS events (
     seq          INTEGER PRIMARY KEY AUTOINCREMENT,  -- 저장한 순서
     alert_id     TEXT NOT NULL UNIQUE,               -- Wazuh 경보 id. 같은 경보는 한 줄만 남는다
@@ -24,12 +49,98 @@ CREATE TABLE IF NOT EXISTS events (
     file_name    TEXT NOT NULL,
     raw          BLOB NOT NULL                       -- 받은 바이트 그대로
 )
-"""
+""",
+    f"CREATE INDEX IF NOT EXISTS waf_requests ON events (target_value, {_AT_SQL}) WHERE kind = 'waf'",
+    """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    started_at TEXT NOT NULL                         -- 이보다 먼저 난 경보로는 조치하지 않는다
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS actions (
+    action_id      INTEGER PRIMARY KEY AUTOINCREMENT, -- 화면과 명령에는 A-12처럼 쓴다
+    run_id         INTEGER NOT NULL REFERENCES runs,
+    target_type    TEXT NOT NULL,
+    target_value   TEXT NOT NULL,
+    state          TEXT NOT NULL,
+    rule_number    INTEGER,                           -- 네트워크 ACL 규칙 번호. 계정이면 NULL
+    before_state   TEXT,                              -- 조치하기 전에 읽은 상태
+    alert_ids      TEXT NOT NULL,                     -- 조건을 채운 경보들 (JSON)
+    requested_by   TEXT NOT NULL,                     -- engine 또는 사람 이름
+    first_alert_at TEXT,                              -- 조건을 채운 경보 가운데 가장 먼저 난 시각
+    planned_at     TEXT NOT NULL,
+    requested_at   TEXT,
+    confirmed_at   TEXT,                              -- 다시 읽어 걸린 것을 확인한 시각
+    effect_at      TEXT,                              -- 연결이 모두 끊긴 것까지 확인한 시각. IP는 볼 수 없어 NULL
+    releasing_at   TEXT,
+    release_from   TEXT,                              -- 해제하기 전 상태. 결과 불명이 차단인지 해제인지도 이것으로 안다
+    released_at    TEXT,
+    release_path   TEXT,                              -- command, screen, outside
+    released_by    TEXT,
+    release_reason TEXT,
+    error          TEXT
+)
+""",
+    f"""
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_action ON actions (target_type, target_value)
+WHERE state IN ({_OPEN_SQL})
+""",
+    """
+CREATE UNIQUE INDEX IF NOT EXISTS one_would_act ON actions (run_id, target_type, target_value)
+WHERE state = 'would_act'
+""",
+    """
+CREATE TABLE IF NOT EXISTS decisions (
+    alert_id   TEXT PRIMARY KEY REFERENCES events (alert_id), -- 경보마다 한 줄
+    run_id     INTEGER NOT NULL REFERENCES runs,
+    outcome    TEXT NOT NULL,                         -- record, notify, would_act, act
+    reason     TEXT NOT NULL,
+    detail     TEXT,
+    alert_ids  TEXT NOT NULL,                         -- 근거가 된 경보들 (JSON)
+    action_id  INTEGER REFERENCES actions,
+    policy     TEXT NOT NULL,                         -- 판단에 쓴 정책의 판과 해시
+    decided_at TEXT NOT NULL
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS timeline (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    at         TEXT NOT NULL,
+    what       TEXT NOT NULL,                         -- engine_start, run_start, 또는 조치가 바뀐 상태
+    action_id  INTEGER REFERENCES actions,
+    from_state TEXT,
+    detail     TEXT
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS notices (
+    notice_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at   TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    target_type  TEXT,
+    target_value TEXT,
+    body         TEXT NOT NULL,
+    bundle       INTEGER NOT NULL,                    -- 같은 대상, 같은 이유끼리 묶어도 되면 1
+    alert_id     TEXT,
+    action_id    INTEGER,
+    sent_at      TEXT                                 -- 아직 보내지 않았으면 NULL
+)
+""",
+)
 
 COLUMNS = (
     "alert_id", "rule_id", "kind", "target_type", "target_value", "actor", "src_ip", "room",
     "allowed", "returned", "request_id", "occurred_at", "alerted_at", "received_at", "problem", "file_name", "raw",
 )  # fmt: skip
+
+EVENT = "seq, " + ", ".join(c for c in COLUMNS if c != "raw")  # 판단에는 원문이 필요 없다
+
+
+def stamp(t: datetime | None = None) -> str:
+    """DB에 적는 시각. 주지 않으면 지금."""
+    return (t or datetime.now(KST)).astimezone(KST).isoformat(timespec="milliseconds")
 
 
 class Store:
@@ -39,8 +150,28 @@ class Store:
         # 커밋이 끝났다고 답한 경보는 전원이 나가도 남아야 한다. 그 뒤에 파일을 지우기 때문이다
         self.db.execute("PRAGMA synchronous=FULL")
         with self.db:
-            self.db.execute(SCHEMA)
+            for sql in SCHEMA:
+                self.db.execute(sql)
+        self._judged = 0  # 여기까지는 모두 판단했다. 다시 훑지 않으려고 둔다
 
+    def close(self) -> None:
+        self.db.close()
+
+    def _rows(self, sql: str, args: tuple | dict = ()) -> list[dict]:
+        cur = self.db.execute(sql, args)
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, row, strict=True)) for row in cur]
+
+    def _row(self, sql: str, args: tuple | dict = ()) -> dict | None:
+        rows = self._rows(sql, args)
+        return rows[0] if rows else None
+
+    def _insert(self, table: str, values: dict) -> int:
+        """한 줄을 넣는다. 커밋은 부르는 쪽이 한다. 칸 이름은 코드에서만 온다."""
+        marks = ", ".join(f":{k}" for k in values)
+        return self.db.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({marks})", values).lastrowid
+
+    # ---- 경보
     def add_event(self, event: dict) -> bool:
         """경보 한 건을 저장한다. 새로 저장했으면 True, 같은 경보 id가 이미 있으면 False."""
         marks = ", ".join("?" * len(COLUMNS))
@@ -54,5 +185,145 @@ class Store:
     def raw_of(self, alert_id: str) -> bytes:
         return self.db.execute("SELECT raw FROM events WHERE alert_id = ?", (alert_id,)).fetchone()[0]
 
-    def close(self) -> None:
-        self.db.close()
+    def next_event(self) -> dict | None:
+        """아직 판단하지 않은 경보 가운데 먼저 저장한 것."""
+        event = self._row(
+            f"SELECT {EVENT} FROM events e WHERE seq > ? AND NOT EXISTS"
+            " (SELECT 1 FROM decisions d WHERE d.alert_id = e.alert_id) ORDER BY seq LIMIT 1",
+            (self._judged,),
+        )
+        if event:
+            self._judged = event["seq"] - 1
+        return event
+
+    def requests_near(self, target: str, at: str, up_to_seq: int, count: int) -> list[tuple[str, str]]:
+        """이 주소의 웹 공격 요청 가운데 at의 앞(at 포함)과 뒤에서 가까운 것 count건씩. (난 시각, 경보 id)의 시각순.
+
+        같은 요청의 경보가 여럿이면 한 건으로 친다. up_to_seq보다 뒤에 저장한 경보는 보지 않는다.
+        가까운 것만 읽으므로 한 주소가 수천 건을 보내도 느려지지 않는다.
+        """
+        sides = []
+        for op, order in (("<=", "DESC"), (">", "ASC")):
+            rows = self.db.execute(
+                f"SELECT request_id, {_AT_SQL}, alert_id FROM events WHERE kind = 'waf' AND target_value = ?"
+                f" AND {_AT_SQL} {op} ? AND request_id IS NOT NULL AND seq <= ? ORDER BY {_AT_SQL} {order}",
+                (target, at, up_to_seq),
+            )
+            found: dict[str, tuple[str, str]] = {}
+            for request_id, when, alert_id in rows:
+                found.setdefault(request_id, (when, alert_id))
+                if len(found) == count:
+                    break
+            rows.close()
+            sides += found.values()
+        return sorted(sides)
+
+    # ---- 테스트 실행
+    def start_run(self, name: str, at: str | None = None) -> dict:
+        now = stamp()
+        with self.db:
+            run_id = self._insert("runs", {"name": name, "started_at": at or now})
+            self._insert("timeline", {"at": now, "what": "run_start", "detail": f"{run_id}. {name}"})
+        return self.current_run()
+
+    def current_run(self) -> dict | None:
+        return self._row("SELECT * FROM runs ORDER BY run_id DESC LIMIT 1")
+
+    def note(self, what: str, detail: str) -> None:
+        """조치가 아닌 일을 timeline에 적는다."""
+        with self.db:
+            self._insert("timeline", {"at": stamp(), "what": what, "detail": detail})
+
+    # ---- 판단에 쓰는 기록
+    def open_action(self, target_type: str, target: str) -> dict | None:
+        """이 대상에 실제로 걸려 있거나 걸려 있을 수 있는 조치. 많아야 하나다."""
+        return self._row(
+            f"SELECT * FROM actions WHERE target_type = ? AND target_value = ? AND state IN ({_OPEN_SQL})",
+            (target_type, target),
+        )
+
+    def would_action(self, run_id: int, target_type: str, target: str) -> dict | None:
+        return self._row(
+            "SELECT * FROM actions WHERE run_id = ? AND target_type = ? AND target_value = ? AND state = 'would_act'",
+            (run_id, target_type, target),
+        )
+
+    def last_release(self, target_type: str, target: str) -> str | None:
+        return self.db.execute(
+            "SELECT max(released_at) FROM actions WHERE target_type = ? AND target_value = ? AND state = 'released'",
+            (target_type, target),
+        ).fetchone()[0]
+
+    def count_ip(self, run_id: int | None) -> int:
+        """지금 걸려 있는 IP 차단 수. 실행이 바뀌어도 이어서 센다. run_id를 주면 그 실행의 "했을 것"도 센다."""
+        return self.db.execute(
+            "SELECT count(*) FROM actions WHERE target_type = 'ip'"
+            f" AND (state IN ({_OPEN_SQL}) OR (state = 'would_act' AND run_id = ?))",
+            (run_id,),
+        ).fetchone()[0]
+
+    def suspended_in(self, run_id: int, count_would: bool) -> set[str]:
+        """이 실행에서 정지한 계정들. 푼 것도 들어간다. 바뀐 것이 없는 실패는 뺀다."""
+        skip = "('failed')" if count_would else "('failed', 'would_act')"
+        rows = self.db.execute(
+            f"SELECT target_value FROM actions WHERE target_type = 'account' AND run_id = ? AND state NOT IN {skip}",
+            (run_id,),
+        )
+        return {r[0] for r in rows}
+
+    # ---- 판단과 조치
+    def save_decision(
+        self, decision: dict, notice: dict | None = None, action: dict | None = None, close: tuple | None = None
+    ) -> int | None:
+        """판단 한 건을 저장한다. 같이 남아야 하는 알림, 조치 기록, 닫을 조치도 한 번에 저장한다.
+
+        close는 (조치 번호, 지금 상태, 바꿀 칸들)이고 상태를 released로 바꾼다. 새 조치 번호를 돌려준다.
+        """
+        with self.db:
+            action_id = None
+            if action:
+                action_id = self._insert("actions", action | {"alert_ids": json.dumps(action["alert_ids"])})
+                self._insert(
+                    "timeline", {"at": decision["decided_at"], "what": action["state"], "action_id": action_id}
+                )
+            if close:
+                target, state, fields = close
+                if self._move(target, state, "released", decision["decided_at"], **fields):
+                    action_id = target
+                else:  # 그 사이에 noibatctl이 바꿨다. 이 경보는 새 상태로 다시 판단한다
+                    raise StateChanged(target)
+            self._insert(
+                "decisions",
+                decision | {"alert_ids": json.dumps(decision["alert_ids"]), "action_id": action_id},
+            )
+            if notice:
+                self._insert("notices", notice | {"action_id": action_id})
+        return action_id
+
+    def change_state(self, action_id: int, state: str, to: str, notice: dict | None = None, **fields: object) -> bool:
+        """지금 상태가 state일 때만 to로 바꾼다. 바꿨으면 True. 알림이 있으면 같이 저장한다."""
+        with self.db:
+            moved = self._move(action_id, state, to, stamp(), **fields)
+            if moved and notice:
+                self._insert("notices", notice | {"action_id": action_id})
+        return moved
+
+    def _move(self, action_id: int, state: str, to: str, at: str, **fields: object) -> bool:
+        if to not in MOVES.get(state, ()):
+            raise ValueError(f"조치의 상태를 {state}에서 {to}로 바꿀 수 없음")
+        sets = "".join(f", {k} = :{k}" for k in fields)
+        cur = self.db.execute(
+            f"UPDATE actions SET state = :to_{sets} WHERE action_id = :id_ AND state = :from_",
+            fields | {"to_": to, "id_": action_id, "from_": state},
+        )
+        if cur.rowcount != 1:
+            return False
+        self._insert(
+            "timeline",
+            {"at": at, "what": to, "action_id": action_id, "from_state": state, "detail": fields.get("error")},
+        )
+        return True
+
+
+class StateChanged(Exception):
+    """바꾸려던 조치를 다른 프로그램이 먼저 바꿨다."""

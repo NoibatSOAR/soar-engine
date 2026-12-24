@@ -1,10 +1,11 @@
 import re
 import tempfile
 import unittest
+import unittest.mock
 from datetime import timedelta
 from pathlib import Path
 
-from soar_engine import policy
+from soar_engine import engine, policy
 from soar_engine.policy import PolicyError
 
 EXAMPLE = Path(__file__).parents[1] / "policy.example.toml"
@@ -108,6 +109,16 @@ class PolicyTest(unittest.TestCase):
         text = self.write(RESPOND | {'acl_id = ""': 'acl_id = " "'}).read_text(encoding="utf-8")
         self.path.write_text(re.sub(r'action = "block"', 'action = "notify"', text), encoding="utf-8")
         self.assertFalse(policy.load(self.path).blocks_ip)
+
+    def test_command_ends_with_2(self):
+        with self.assertLogs("soar_engine", "ERROR"):
+            self.assertEqual(engine.main(["--policy", str(self.write({"attempts = 5": ""})), "--check"]), 2)
+        with self.assertLogs("soar_engine", "INFO"):
+            self.assertEqual(engine.main(["--policy", str(EXAMPLE), "--check"]), 0)
+        for argv in (["--check"], ["--inbox", "x"], []):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as c, unittest.mock.patch("sys.stderr"):
+                engine.main(argv)
+            self.assertEqual(c.exception.code, 2)
 
 
 if __name__ == "__main__":
