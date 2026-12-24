@@ -74,7 +74,9 @@ class MessengerAccounts:
             status, body, error = self._send("GET", f"/engine/users/{name}")
         except (_NotSent, _NoAnswer) as e:
             return Result("unreadable", error=str(e))
-        if status == 200 and {"status", "role", "session_count"} <= body.keys():
+        kinds = {"status": str, "role": str, "session_count": int}
+        # 역할을 모르면 owner인지 알 수 없으므로 읽지 못한 것으로 본다. True도 int라서 type으로 견준다
+        if status == 200 and all(type(body.get(k)) is t for k, t in kinds.items()):
             return body
         return Result("no_account" if error == "404 user_not_found" else "unreadable", error=error)
 

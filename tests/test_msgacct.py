@@ -102,7 +102,9 @@ class MsgacctTest(unittest.TestCase):
 
     def test_unreadable(self):
         for answer in ((401, {"error": "unauthorized"}), (429, {}), (503, {"error": "db_unavailable"}), (500, b"<html>"),
-                       (200, b"[]"), (200, {"status": "active"}), (200, b"\xff"), ("close", None), ("wait", None)):  # fmt: skip
+                       (200, b"[]"), (200, {"status": "active"}), (200, b"\xff"), ("close", None), ("wait", None),
+                       (200, {"status": "active", "role": None, "session_count": 0}),
+                       (200, {"status": "disabled", "role": "user", "session_count": False})):  # fmt: skip
             for function in ("lookup", "check"):
                 with self.subTest(answer=answer, function=function):
                     got = self.ask(function, *answer)
