@@ -31,7 +31,7 @@ MOVES = {
 NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", "release_path", "released_by", "release_reason"))
 
 # 경보가 난 시각. playbook.time_of와 같은 뜻이다
-_AT_SQL = "min(coalesce(occurred_at, alerted_at), coalesce(alerted_at, occurred_at))"
+AT_SQL = "min(coalesce(occurred_at, alerted_at), coalesce(alerted_at, occurred_at))"
 _OPEN_SQL = ", ".join(f"'{s}'" for s in OPEN)
 
 SCHEMA = (
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS events (
     raw          BLOB NOT NULL                       -- 받은 바이트 그대로
 )
 """,
-    f"CREATE INDEX IF NOT EXISTS waf_requests ON events (target_value, {_AT_SQL}) WHERE kind = 'waf'",
+    f"CREATE INDEX IF NOT EXISTS waf_requests ON events (target_value, {AT_SQL}) WHERE kind = 'waf'",
     """
 CREATE TABLE IF NOT EXISTS runs (
     run_id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -214,8 +214,8 @@ class Store:
         sides, seen = [], set()
         for op, order in (("<=", "DESC"), (">", "ASC")):
             rows = self.db.execute(
-                f"SELECT request_id, {_AT_SQL}, alert_id FROM events WHERE kind = 'waf' AND target_value = ?"
-                f" AND {_AT_SQL} {op} ? AND request_id IS NOT NULL AND seq <= ? ORDER BY {_AT_SQL} {order}",
+                f"SELECT request_id, {AT_SQL}, alert_id FROM events WHERE kind = 'waf' AND target_value = ?"
+                f" AND {AT_SQL} {op} ? AND request_id IS NOT NULL AND seq <= ? ORDER BY {AT_SQL} {order}",
                 (target, at, up_to_seq),
             )
             found: dict[str, tuple[str, str]] = {}

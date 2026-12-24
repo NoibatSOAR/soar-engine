@@ -13,7 +13,7 @@ from pathlib import Path
 from soar_engine import policy
 from soar_engine.engine import connect
 from soar_engine.playbook import RELEASE_WAIT, Playbook
-from soar_engine.store import COLUMNS, KST, OPEN, Store, stamp
+from soar_engine.store import AT_SQL, COLUMNS, KST, OPEN, Store, stamp
 
 
 DB_ENV, POLICY_ENV = "SOAR_ENGINE_DB", "SOAR_ENGINE_POLICY"
@@ -56,7 +56,7 @@ def replay(source: Path, out: Path, rules: policy.Policy, since: datetime | None
         with store.db:
             marks = ", ".join("?" * (len(COLUMNS) + 1))
             store.db.executemany(f"INSERT INTO events ({columns}) VALUES ({marks})", rows)
-        first = store.db.execute("SELECT min(coalesce(occurred_at, alerted_at, received_at)) FROM events").fetchone()[0]
+        first = store.db.execute(f"SELECT min(coalesce({AT_SQL}, received_at)) FROM events").fetchone()[0]
         store.start_run(name, stamp(since) if since else first)
         store.note("replay", f"원본 {source.name}, 정책 {rules.version} ({rules.digest})")
         book, done = Playbook(store, rules), Counter()

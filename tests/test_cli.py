@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import os
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -75,6 +76,14 @@ class ReplayTest(CommandBase):
         _, second, _ = self.replay(out=self.dir / "out2.db")
         _, third, _ = self.replay(source=self.out, out=self.dir / "out3.db")  # 판단이 든 DB에서도 경보만 가져온다
         self.assertEqual(second, third)
+
+    def test_first_alert_starts_the_run_even_when_log_time_is_ahead(self):
+        db = sqlite3.connect(self.source)
+        db.execute("UPDATE events SET occurred_at = ? WHERE rule_id = '102002'", (stamp(T0 + timedelta(seconds=62)),))
+        db.execute("DELETE FROM events WHERE rule_id != '102002'")
+        db.commit()
+        db.close()
+        self.assertRegex(self.replay()[1], r"102002 +would_act +rule +1")
 
     def test_since(self):
         code, text, _ = self.replay("--since", "2026-01-05 10:00:30")
