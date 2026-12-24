@@ -322,6 +322,7 @@ class Playbook:
         module = self.modules[a["target_type"]]
         found = call(module.check, a["target_value"], a["rule_number"], broken="unreadable")
         if found.status == "present":
+            self._effect_seen(a, found)
             return replace(v, outcome="notify", reason="still_after", detail=name)
         if found.status == "absent":
             return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside", closing=a)
@@ -347,7 +348,14 @@ class Playbook:
         if found.status == "absent":
             if not self._released_outside(a, found):
                 return "changed"
+        if found.status == "present":
+            self._effect_seen(a, found)
         return found.status
+
+    def _effect_seen(self, a: dict, found: Result) -> None:
+        """조치할 때는 못 본 효과(연결이 모두 끊김)를 나중에 읽었으면 그 시각을 적는다."""
+        if found.cleared and not a["effect_at"]:
+            self.store.set_time(a, "effect_at")
 
     def _released_outside(self, a: dict, found: Result) -> bool:
         note = action_notice(a, "released_outside", "block", "[풀려 있음] 엔진 밖에서 {} 푼 것으로 보입니다.")

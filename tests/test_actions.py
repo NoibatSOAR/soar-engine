@@ -175,6 +175,23 @@ class ActTest(ActBase):
         self.assertEqual((self.log, self.action()["state"]), (["lookup"], "failed"))
         self.assertIn("새 테스트 실행", self.last("notices")["body"])
 
+    def test_effect_seen_later(self):
+        """5회 안에 연결이 끊긴 것을 못 봤으면, 나중에 읽어서 본 시각을 적는다. 한 번 적은 시각은 바꾸지 않는다."""
+        def again():
+            return self.suspend(self.action()["target_value"], datetime.now(KST) + timedelta(seconds=1))
+
+        for read in (lambda: self.book.confirm(self.action()), again):
+            self.account.answers["check"] = [Result("present", cleared=False)] * 6
+            self.suspend(f"user{len(self.rows('actions'))}")
+            self.assertEqual((self.action()["state"], self.action()["effect_at"]), ("active", None))
+            read()
+            self.assertIsNone(self.action()["effect_at"])  # 여섯 번째도 아직 남아 있다
+            read()
+            seen = self.action()["effect_at"]
+            self.assertIsNotNone(seen)
+            read()
+            self.assertEqual(self.action()["effect_at"], seen)
+
     def test_accepted_but_released_before_it_was_seen(self):
         """걸었다는 답을 받았으면, 확인하지 못한 사이에 풀렸어도 실패가 아니다. 계정 상한에 센다."""
         self.account.answers["check"] = [Result("unreadable", error="503 busy")] * 5
