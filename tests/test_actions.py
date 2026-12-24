@@ -161,6 +161,20 @@ class ActTest(ActBase):
         self.assertEqual((self.log, self.store.suspended_in(1, False)), (["lookup", "block"], set()))
         self.assertIsNone(self.store.begin_release("A-1", "팀원", "test"))
 
+    def test_new_run_before_the_request(self):
+        """예정을 저장한 뒤 요청하기 전에 새 실행이 시작되면 요청하지 않는다."""
+        real = self.book._write
+
+        def raced(*args):
+            written = real(*args)
+            self.store.start_run("다음 실행")
+            return written
+
+        with mock.patch.object(self.book, "_write", raced):
+            self.suspend()
+        self.assertEqual((self.log, self.action()["state"]), (["lookup"], "failed"))
+        self.assertIn("새 테스트 실행", self.last("notices")["body"])
+
     def test_accepted_but_released_before_it_was_seen(self):
         """걸었다는 답을 받았으면, 확인하지 못한 사이에 풀렸어도 실패가 아니다. 계정 상한에 센다."""
         self.account.answers["check"] = [Result("unreadable", error="503 busy")] * 5
@@ -471,7 +485,7 @@ class StoppedTest(ActBase):
         self.assertEqual((self.action()["state"], self.log.count("block")), ("active", 1))
 
     def test_before_requested_is_saved(self):
-        self.crash(self.store, "change_state")
+        self.crash(self.store, "begin_request")
         self.assertEqual(self.action()["state"], "planned")
         self.assertEqual(self.book.step(), {})
         self.assertEqual((self.action()["state"], self.action()["error"]), ("failed", "요청 전에 꺼짐"))

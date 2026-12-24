@@ -233,11 +233,14 @@ class Store:
         return sorted(sides)
 
     # ---- 테스트 실행
-    def start_run(self, name: str, at: str | None = None) -> dict:
-        now = stamp()
+    def start_run(self, name: str, at: str | None = None, only_first: bool = False) -> dict:
+        """새 실행을 시작한다. only_first면 실행이 하나도 없을 때만 만든다. 지금의 실행을 돌려준다."""
         with self.db:
-            run_id = self._insert("runs", {"name": name, "started_at": at or now})
-            self._insert("timeline", {"at": now, "what": "run_start", "detail": f"{run_id}. {name}"})
+            self.db.execute("BEGIN IMMEDIATE")  # 보고 나서 만드는 사이에 다른 프로그램이 끼어들지 않게 한다
+            if not (only_first and self.current_run()):
+                now = stamp()
+                run_id = self._insert("runs", {"name": name, "started_at": at or now})
+                self._insert("timeline", {"at": now, "what": "run_start", "detail": f"{run_id}. {name}"})
         return self.current_run()
 
     def current_run(self) -> dict | None:
@@ -336,6 +339,13 @@ class Store:
             if notice:
                 self._insert("notices", notice | {"action_id": action_id})
         return action_id
+
+    def begin_request(self, a: dict) -> bool:
+        """조치를 요청하기 직전에 적는다. 그 사이에 새 테스트 실행이 시작됐으면 적지 않고 False."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            now = stamp()
+            return self.current_run()["run_id"] == a["run_id"] and self._move(a, "requested", now, requested_at=now)
 
     def change_state(self, a: dict, to: str, notice: dict | None = None, **fields: object) -> bool:
         """읽어 둔 조치 a가 그대로일 때만 to로 바꾼다. 바꿨으면 True. 알림이 있으면 같이 저장한다."""

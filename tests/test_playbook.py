@@ -321,6 +321,16 @@ class KeepTest(Base):
         self.assertEqual(Playbook(empty, self.policy).run["name"], "첫 실행")
 
 
+class FirstRunTest(unittest.TestCase):
+    def test_does_not_replace_a_run_someone_started(self):
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+
+        store.start_run("1차 테스트")
+        self.assertEqual(Playbook(store, policy.load(EXAMPLE)).run["name"], "1차 테스트")
+        self.assertEqual(store.start_run("첫 실행", only_first=True)["run_id"], 1)
+
+
 class LoopTest(Base):
     def test_judges_even_when_inbox_cannot_be_read(self):
         self.add("102002", "user1", datetime.now(KST))

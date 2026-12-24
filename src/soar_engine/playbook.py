@@ -228,7 +228,7 @@ class Playbook:
     def __init__(self, store: Store, policy: Policy, modules: dict[str, BlockModule] | None = None):
         """modules는 대상 종류(ip, account)마다 부를 모듈. 관찰 모드에서는 비워 두며, 그러면 밖으로 요청하지 않는다."""
         self.store, self.policy, self.modules = store, policy, modules or {}
-        self.run = store.current_run() or store.start_run("첫 실행")
+        self.run = store.start_run("첫 실행", only_first=True)
 
     def step(self, stopping: Callable[[], bool] = lambda: False) -> Counter:
         """아직 판단하지 않은 경보를 저장한 순서대로 모두 판단한다. DB 오류는 그대로 올린다."""
@@ -286,7 +286,12 @@ class Playbook:
         action = self._new_action(event, v, "planned", now)
         action |= {"rule_number": found.free_number, "before_state": found.status}
         ref = f"A-{self._write(event, v, now, action)}"
-        self.store.change_state(self.store.get_action(ref), "requested", requested_at=stamp())
+        action = self.store.get_action(ref)
+        if not self.store.begin_request(action):  # 그대로 보내면 새 실행의 계정 상한에 세지 않는 조치가 된다
+            why = "요청하기 전에 새 테스트 실행이 시작됨"
+            note = action_notice(action, "failed", "block", f"[실패] {{}} 하지 않았습니다. {why}")
+            self.store.change_state(action, "failed", note, error=why)
+            return v.outcome, v.reason
         sent = call(module.block, target, found.free_number, broken="no_answer")
         action = self.store.get_action(ref)
         if sent.status == "already_present":  # 조회한 뒤에 사람이 먼저 걸었다. 엔진의 조치로 적으면 그 사람의 것을 풀게 된다
