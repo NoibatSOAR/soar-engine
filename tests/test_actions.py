@@ -649,17 +649,19 @@ class ReleaseTest(ActBase):
         for by, status in (("팀원1", "refused"), ("팀원2", "refused")):
             self.store.finish_release(self.store.begin_release("A-1", by, "test"), Result(status))
         same = self.store.get_action("A-1")
-        self.assertEqual(same | {"revision": 0, "error": None}, old | {"revision": 0, "error": None})
+        self.assertEqual(same | {"revision": 0}, old | {"revision": 0})
         self.assertFalse(self.store.change_state(old, "failed"))
         self.assertTrue(self.store.change_state(same, "failed"))
 
     def test_refused_keeps_the_earlier_try(self):
         """앞선 해제의 결과를 모르는데 다음 해제가 거절되면, 실제로 풀었을 수 있는 앞사람의 이름과 이유를 남긴다."""
-        self.store.finish_release(self.store.begin_release("A-1", "팀원1", "test"), Result("unreadable"))
+        a = self.store.begin_release("A-1", "팀원1", "test")
+        self.store.finish_release(a, Result("unreadable", error="503"))
         first = self.store.get_action("A-1")
         a = self.store.begin_release("A-1", "팀원2", "false_positive")
-        self.assertEqual(self.store.finish_release(a, Result("refused")), "unknown")
+        self.assertEqual(self.store.finish_release(a, Result("refused", error="429")), "unknown")
         now = self.store.get_action("A-1")
+        self.assertEqual((now["error"], self.last("timeline")["detail"]), ("503", "429"))
         self.assertEqual((now["released_by"], now["release_reason"], now["doing"]), ("팀원1", "test", "release"))
         self.assertEqual(now["releasing_at"], first["releasing_at"])
 

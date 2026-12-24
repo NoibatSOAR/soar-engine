@@ -358,10 +358,15 @@ class Store:
             now = stamp()
             return self.current_run()["run_id"] == a["run_id"] and self._move(a, "requested", now, requested_at=now)
 
-    def change_state(self, a: dict, to: str, notice: dict | None = None, **fields: object) -> bool:
-        """읽어 둔 조치 a가 그대로일 때만 to로 바꾼다. 바꿨으면 True. 알림이 있으면 같이 저장한다."""
+    def change_state(
+        self, a: dict, to: str, notice: dict | None = None, detail: str | None = None, **fields: object
+    ) -> bool:
+        """읽어 둔 조치 a가 그대로일 때만 to로 바꾼다. 바꿨으면 True. 알림이 있으면 같이 저장한다.
+
+        detail은 timeline에 적을 말이다. 주지 않으면 error를 적는다.
+        """
         with self.db:
-            moved = self._move(a, to, stamp(), **fields)
+            moved = self._move(a, to, stamp(), detail, **fields)
             if moved and notice:
                 self._insert("notices", notice)
         return moved
@@ -421,13 +426,14 @@ class Store:
             to, fields = a["release_from"], {k: a["before"][k] for k in NOT_RELEASED}
             why = result.error or "거절됨"
             note = action_notice(a, "release_failed", "release", f"[해제 실패] {{}} 하지 못했습니다. {why}")
+            fields["error"] = a["before"]["error"]  # 이번에 거절된 이유는 timeline과 알림에 남는다
         else:
             to, fields = "unknown", {"doing": "release"}
             note = unsure_notice(a, "release", result.error)
-        self.change_state(a, to, note, error=result.error, **fields)
+        self.change_state(a, to, note, detail=result.error, **{"error": result.error} | fields)
         return self.get_action(f"A-{a['action_id']}")["state"]
 
-    def _move(self, a: dict, to: str, at: str, **fields: object) -> bool:
+    def _move(self, a: dict, to: str, at: str, detail: str | None = None, **fields: object) -> bool:
         action_id, state = a["action_id"], a["state"]
         if to not in MOVES.get(state, ()):
             raise ValueError(f"조치의 상태를 {state}에서 {to}로 바꿀 수 없음")
@@ -439,7 +445,7 @@ class Store:
         )
         if cur.rowcount != 1:
             return False
-        detail = fields.get("error")
+        detail = detail or fields.get("error")
         if to == "releasing":  # 두 번 넘게 시도하면 조치에는 마지막 것만 남으므로 여기에도 적는다
             detail = f"{fields.get('released_by')}, {fields.get('release_reason')}"
         self._insert(
