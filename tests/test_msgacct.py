@@ -31,11 +31,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.stop.wait(5)
             return
         raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        if slow := self.server.slow:
+            self.server.stop.wait(slow)
         self.send_response(code)
         self.send_header("Content-Length", str(len(raw)))
         for k, v in headers:
             self.send_header(k, v)
         self.end_headers()
+        if slow:
+            self.server.stop.wait(slow)
         self.wfile.write(raw)
 
     do_POST = do_GET
@@ -48,7 +52,7 @@ class MsgacctTest(unittest.TestCase):
     def setUp(self):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.seen, self.server.stop = [], threading.Event()
-        self.server.answer = (200, {})
+        self.server.answer, self.server.slow = (200, {}), 0
         threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -104,7 +108,11 @@ class MsgacctTest(unittest.TestCase):
         for answer in ((401, {"error": "unauthorized"}), (429, {}), (503, {"error": "db_unavailable"}), (500, b"<html>"),
                        (200, b"[]"), (200, {"status": "active"}), (200, b"\xff"), ("close", None), ("wait", None),
                        (200, {"status": "active", "role": None, "session_count": 0}),
-                       (200, {"status": "disabled", "role": "user", "session_count": False})):  # fmt: skip
+                       (200, {"status": "disabled", "role": "user", "session_count": False}),
+                       (200, {"status": "active", "role": "user", "session_count": -1}),
+                       (200, {"status": "active", "role": "", "session_count": 0}),
+                       (200, {"status": "gone", "role": "user", "session_count": 0}),
+                       (503, {"error": []})):  # fmt: skip
             for function in ("lookup", "check"):
                 with self.subTest(answer=answer, function=function):
                     got = self.ask(function, *answer)
@@ -112,16 +120,17 @@ class MsgacctTest(unittest.TestCase):
                     self.assertTrue(got.error)
 
     def test_change(self):
-        self.assertEqual(self.ask("block", 200, {"changed": True}).status, "accepted")
-        self.assertEqual(self.ask("block", 200, {"changed": False}).status, "already_present")
-        self.assertEqual(self.ask("release", 200, {"changed": True}).status, "accepted")
-        self.assertEqual(self.ask("release", 200, {"changed": False}).status, "already_absent")
+        for function, status, same in (("block", "disabled", "already_present"), ("release", "active", "already_absent")):
+            self.assertEqual(self.ask(function, 200, {"status": status, "changed": True}).status, "accepted")
+            self.assertEqual(self.ask(function, 200, {"status": status, "changed": False}).status, same)
 
     def test_change_refused_or_unsure(self):
         refused = [(c, {"error": "x"}) for c in (400, 401, 403, 404, 405, 408, 409, 413, 415, 429, 431)]
         refused += [(503, {"error": "busy"}), (503, {"error": "exempt_list_unavailable"})]
         unsure = [(503, {"error": "db_unavailable"}), (503, {}), (500, {"error": "internal_error"}), (500, b""),
-                  (302, {}), ("close", None), ("wait", None)]  # fmt: skip
+                  (302, {}), ("close", None), ("wait", None), (503, {"error": []}), (503, {"error": {}}),
+                  (200, {}), (200, {"status": "disabled"}), (200, {"status": "pending", "changed": True}),
+                  (200, {"status": ["active"], "changed": 1})]  # fmt: skip
         for answers, want in ((refused, "refused"), (unsure, "no_answer")):
             for answer in answers:
                 for function in ("block", "release"):
@@ -143,6 +152,13 @@ class MsgacctTest(unittest.TestCase):
         start = time.monotonic()
         self.ask("block", "wait", None)
         self.assertLess(time.monotonic() - start, 1.5)
+
+    def test_timeout_is_for_the_whole_answer(self):
+        """머리와 본문이 따로 늦어도 합쳐서 제한 시간을 넘기면 기다리지 않는다."""
+        self.server.slow = 0.2
+        self.assertEqual(self.ask("block", 200, {"status": "disabled", "changed": True}).status, "no_answer")
+        self.server.slow = 0.05
+        self.assertEqual(self.ask("block", 200, {"status": "disabled", "changed": True}).status, "accepted")
 
     def test_name_is_checked_before_sending(self):
         for name in ("../alert", "a", "User1", "user1/status", "user1\r\nX: y", ""):

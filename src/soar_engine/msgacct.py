@@ -21,6 +21,8 @@ MAX_BODY = 64 * 1024
 REFUSED = {400, 401, 403, 404, 405, 408, 409, 413, 415, 429, 431}
 REFUSED_503 = {"busy", "exempt_list_unavailable"}
 
+STATUSES, ROLES = {"active", "disabled", "pending"}, {"owner", "admin", "user"}
+
 
 class _NotSent(Exception):
     """연결하지 못해 요청을 보내지 못함."""
@@ -28,6 +30,10 @@ class _NotSent(Exception):
 
 class _NoAnswer(Exception):
     """요청을 보냈지만 응답을 받지 못함."""
+
+
+def _one_of(value: object, known: set[str]) -> bool:
+    return isinstance(value, str) and value in known
 
 
 class MessengerAccounts:
@@ -74,10 +80,11 @@ class MessengerAccounts:
             status, body, error = self._send("GET", f"/engine/users/{name}")
         except (_NotSent, _NoAnswer) as e:
             return Result("unreadable", error=str(e))
-        kinds = {"status": str, "role": str, "session_count": int}
-        # 역할을 모르면 owner인지 알 수 없으므로 읽지 못한 것으로 본다. True도 int라서 type으로 견준다
-        if status == 200 and all(type(body.get(k)) is t for k, t in kinds.items()):
-            return body
+        if status == 200:
+            count = body.get("session_count")
+            # 역할을 모르면 owner인지 알 수 없으므로 읽지 못한 것으로 본다. True도 int라서 type으로 견준다
+            known = _one_of(body.get("status"), STATUSES) and _one_of(body.get("role"), ROLES)
+            return body if known and type(count) is int and count >= 0 else Result("unreadable", error="모르는 응답")
         return Result("no_account" if error == "404 user_not_found" else "unreadable", error=error)
 
     def _change(self, name: str, to: str) -> Result:
@@ -90,9 +97,11 @@ class MessengerAccounts:
         except _NoAnswer as e:
             return Result("no_answer", error=str(e))
         if status == 200:
+            if body.get("status") != to or type(body.get("changed")) is not bool:
+                return Result("no_answer", error="모르는 응답")
             same = "already_absent" if to == "active" else "already_present"
-            return Result(same if body.get("changed") is False else "accepted")
-        refused = status in REFUSED or (status == 503 and body.get("error") in REFUSED_503)
+            return Result("accepted" if body["changed"] else same)
+        refused = status in REFUSED or (status == 503 and _one_of(body.get("error"), REFUSED_503))
         return Result("refused" if refused else "no_answer", error=error)
 
     def _send(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict, str]:
@@ -107,9 +116,11 @@ class MessengerAccounts:
             except OSError as e:  # 인증서가 맞지 않는 것과 시간 초과도 OSError다
                 raise _NotSent(f"연결하지 못함: {type(e).__name__}") from e
             try:
-                conn.sock.settimeout(max(0.1, until - time.monotonic()))
+                sock = conn.sock  # 응답의 머리를 읽고 나면 conn.sock은 비어 있을 수 있다
+                sock.settimeout(max(0.1, until - time.monotonic()))
                 conn.request(method, path, data, headers)
                 response = conn.getresponse()
+                sock.settimeout(max(0.1, until - time.monotonic()))
                 status, raw = response.status, response.read(MAX_BODY)
             except (OSError, http.client.HTTPException) as e:
                 raise _NoAnswer(f"응답 없음: {type(e).__name__}") from e
