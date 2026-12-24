@@ -247,7 +247,7 @@ class LiveTest(CommandBase):
     def test_wrong_db_is_not_changed(self):
         other, text = self.dir / "other.db", self.dir / "note.db"
         db = sqlite3.connect(other)
-        db.execute("CREATE TABLE events (alert_id TEXT)")
+        db.execute(f"CREATE TABLE events (seq INTEGER, {', '.join(COLUMNS)})")  # 경보만 옮겨 담은 다른 프로그램의 DB
         db.close()
         text.write_text("메모" * 100, encoding="utf-8")
         (self.dir / "empty.db").touch()

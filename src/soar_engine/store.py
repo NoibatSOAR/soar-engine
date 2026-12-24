@@ -166,7 +166,9 @@ def is_ours(db: Path, empty: bool = False) -> bool:
     try:
         if not con.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
             return empty
-        return {r[1] for r in con.execute("PRAGMA table_info(events)")} >= {"seq", *COLUMNS}
+        columns = {r[1]: r[5] for r in con.execute("PRAGMA table_info(events)")}  # r[5]는 기본 키인지
+        # 경보를 옮겨 담은 분석용 DB에도 같은 칸이 있을 수 있다. 그런 사본에는 기본 키가 없다
+        return columns.keys() >= {*COLUMNS} and columns.get("seq") == 1
     finally:
         con.close()
 
