@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 
 from soar_engine.blocker import BlockModule, Result, call, verify
 from soar_engine.msgacct import NAME
-from soar_engine.policy import Policy
+from soar_engine.policy import NO_ACCOUNT_RULE, Policy
 from soar_engine.store import NOT_RELEASED, StateChanged, Store, action_notice, stamp, unsure_notice
 
 log = logging.getLogger("soar_engine.playbook")
@@ -100,8 +100,10 @@ def judge(event: dict, policy: Policy, facts: Facts, now: datetime) -> Verdict:
         return Verdict("record", "stale", "테스트 실행을 시작하기 전의 경보")
     if now - at > policy.stale_after:
         return Verdict("record", "stale", f"난 지 {(now - at).total_seconds():.0f}초 지남")
-    if rule in policy.notify_only_rules:
-        return Verdict("notify", "by_policy" if target else "no_login")
+    if rule == NO_ACCOUNT_RULE:
+        return Verdict("notify", "no_login")
+    if rule in policy.notify_only_rules and target:
+        return Verdict("notify", "by_policy")
     if not target:
         return Verdict("notify", "no_target")
     if kind == "waf" and not event["request_id"]:

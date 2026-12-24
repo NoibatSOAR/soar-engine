@@ -182,6 +182,7 @@ class JudgeTest(Base):
         )
         self.assertEqual(self.judge("100150", IP, T0), ("notify", "by_policy"))
         self.assertEqual(self.judge("102003", "user1", T0), ("notify", "by_policy"))
+        self.assertEqual(self.judge("102003", None, T0), ("notify", "no_target"))  # 로그인하지 않은 접속은 102001뿐이다
         self.assertEqual([self.judge("100001", IP, T0)[1] for _ in range(3)][1:], ["below_repeat", "by_policy"])
 
     def test_bad_target(self):
