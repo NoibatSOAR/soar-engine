@@ -130,6 +130,11 @@ class JudgeTest(Base):
         near = self.store.requests_near(IP, stamp(sec(4)), last["seq"], 3)
         self.assertEqual([r[2] for r in near], ["a", "b", "c"])
 
+    def test_old_alerts_are_not_counted_at_all(self):
+        with mock.patch.object(self.store, "requests_near", side_effect=AssertionError):
+            self.assertEqual(self.judge("100001", IP, T0, sec(301))[1], "stale")
+            self.assertEqual(self.judge("100001", IP, T0 - timedelta(hours=2))[1], "stale")
+
     def test_three_requests_in_five_minutes(self):
         self.assertEqual(self.judge("100001", IP, sec(0)), ("record", "below_repeat"))
         self.assertEqual(self.judge("100002", IP, sec(10)), ("record", "below_repeat"))

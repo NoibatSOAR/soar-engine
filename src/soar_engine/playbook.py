@@ -439,7 +439,8 @@ class Playbook:
         found = self.store.open_action(kind, target)
         released = self.store.last_release(kind, target, stamp(now))
         requests = []
-        if event["kind"] == "waf" and at:
+        # 오래된 경보는 judge가 먼저 거르므로 세지 않는다. 꺼져 있던 동안 쌓인 수만 건에서 새 경보가 밀리지 않게 한다
+        if event["kind"] == "waf" and at and at >= start and now - at <= self.policy.stale_after:
             requests = self.store.requests_near(target, stamp(at), event["seq"], self.policy.repeat_count)
         return Facts(
             run_start=start,
