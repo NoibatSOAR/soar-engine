@@ -4,8 +4,13 @@
 조금이라도 모르면 no_answer를 쓴다. 엔진은 no_answer를 받으면 다시 요청하지 않고 읽어서 확인한다.
 """
 
+import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
+
+log = logging.getLogger("soar_engine.blocker")
 
 
 @dataclass(frozen=True)
@@ -36,3 +41,31 @@ class BlockModule(Protocol):
     def check(self, target: str, rule_number: int | None) -> Result: ...
 
     def release(self, target: str, rule_number: int | None) -> Result: ...
+
+
+def call(function: Callable[..., Result], *args: object, broken: str) -> Result:
+    """모듈의 함수를 부른다. 약속과 달리 예외가 나면 broken 상태로 바꿔, 엔진이 멈추지 않게 한다."""
+    try:
+        return function(*args)
+    except Exception as e:
+        log.exception("차단 모듈에서 예외가 남")
+        return Result(broken, error=f"{type(e).__name__}: {e}"[:200])
+
+
+def verify(
+    module: BlockModule, target: str, rule_number: int | None, want: str, attempts: int = 5, interval_s: float = 1.0
+) -> Result:
+    """상태가 want(present 또는 absent)가 될 때까지 다시 읽고, 마지막으로 읽은 답을 돌려준다.
+
+    첫 번째는 바로 읽는다. 돌려받은 상태가 want가 아니면 끝까지 확인하지 못한 것이다.
+    """
+    last = Result("unreadable")
+    for i in range(attempts):
+        if i:
+            time.sleep(interval_s)
+        now = call(module.check, target, rule_number, broken="unreadable")
+        if now.status != "unreadable" or last.status == "unreadable":
+            last = now  # 읽지 못한 답으로 앞서 읽은 답을 덮지 않는다
+        if now.status == want and now.cleared is not False:
+            break
+    return last
