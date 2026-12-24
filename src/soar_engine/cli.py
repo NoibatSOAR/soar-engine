@@ -13,7 +13,7 @@ from pathlib import Path
 from soar_engine import policy
 from soar_engine.engine import connect
 from soar_engine.playbook import RELEASE_WAIT, Playbook
-from soar_engine.store import AT_SQL, COLUMNS, KST, OPEN, Store, stamp
+from soar_engine.store import AT_SQL, COLUMNS, KST, OPEN, Store, is_ours, stamp
 
 
 DB_ENV, POLICY_ENV = "SOAR_ENGINE_DB", "SOAR_ENGINE_POLICY"
@@ -110,12 +110,7 @@ def open_store(db: Path | None) -> Store:
     if hasattr(os, "geteuid") and db.stat().st_uid != os.geteuid():
         # root로 열면 DB 옆의 파일이 root 것이 되어 엔진이 쓰지 못할 수 있다
         raise Failed("DB의 주인과 다른 계정임. 엔진을 돌리는 계정으로, sudo 없이 실행해야 함")
-    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-    try:  # Store가 테이블을 만들기 전에 본다. 경로를 잘못 주면 남의 DB를 고치게 된다
-        ours = {r[1] for r in con.execute("PRAGMA table_info(events)")} >= set(COLUMNS)
-    finally:
-        con.close()
-    if not ours:
+    if not is_ours(db):  # Store를 열면 테이블을 만들므로 먼저 본다
         raise Failed(f"엔진의 DB가 아님: {db}")
     return Store(db)
 

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from soar_engine import ingest
+from soar_engine import engine, ingest
 from soar_engine.ingest import Counts, Ingestor, extract
 from soar_engine.store import Store
 
@@ -362,6 +362,21 @@ class IngestTest(unittest.TestCase):
 
 
 class CommandTest(unittest.TestCase):
+    def test_wrong_db_is_not_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other, new = Path(tmp) / "other.db", Path(tmp) / "new.db"
+            db = sqlite3.connect(other)
+            db.execute("CREATE TABLE notes (x)")
+            db.close()
+            db = sqlite3.connect(new)
+            db.execute("PRAGMA journal_mode=WAL")  # DB를 처음 만들다가 꺼진 모양
+            db.close()
+            before = other.read_bytes()
+            for path, want in ((other, 2), (new, 0), (new, 0)):
+                with self.subTest(path=path.name), self.assertLogs("soar_engine", "INFO"):
+                    self.assertEqual(engine.main(["--inbox", tmp, "--db", str(path), "--once"]), want)
+            self.assertEqual(other.read_bytes(), before)
+
     def test_killed_again_and_again(self):
         """프로세스를 여러 번 강제로 끝내도 경보가 빠지거나 두 번 저장되지 않는다."""
         with tempfile.TemporaryDirectory() as tmp:

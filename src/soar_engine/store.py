@@ -150,6 +150,20 @@ COLUMNS = (
 EVENT = "seq, " + ", ".join(c for c in COLUMNS if c != "raw")  # 판단에는 원문이 필요 없다
 
 
+def is_ours(db: Path, empty: bool = False) -> bool:
+    """이미 있는 파일이 엔진의 DB인지. 읽기만 하므로 다른 프로그램의 DB를 바꾸지 않는다.
+
+    empty는 테이블이 하나도 없을 때의 답이다. 엔진이 DB를 처음 만들다가 꺼지면 그런 파일이 남는다.
+    """
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        if not con.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+            return empty
+        return {r[1] for r in con.execute("PRAGMA table_info(events)")} >= {"seq", *COLUMNS}
+    finally:
+        con.close()
+
+
 def stamp(t: datetime | None = None) -> str:
     """DB에 적는 시각. 주지 않으면 지금."""
     return (t or datetime.now(KST)).astimezone(KST).isoformat(timespec="milliseconds")

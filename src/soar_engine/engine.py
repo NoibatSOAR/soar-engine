@@ -17,7 +17,7 @@ from soar_engine import msgacct, policy
 from soar_engine.blocker import BlockModule
 from soar_engine.ingest import Ingestor
 from soar_engine.playbook import Playbook
-from soar_engine.store import Store
+from soar_engine.store import Store, is_ours
 
 log = logging.getLogger("soar_engine")
 INTERVAL_S = 0.5
@@ -104,6 +104,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     try:
+        if args.db.is_file() and not is_ours(args.db, empty=True):
+            log.error("엔진의 DB가 아님: %s", args.db)
+            return 2
         store = Store(args.db)
         ingestor = Ingestor(args.inbox, store)
         playbook = Playbook(store, rules, modules) if rules else None
