@@ -228,6 +228,12 @@ class IngestTest(unittest.TestCase):
         bodies = [n["body"] for n in self.store._rows("SELECT body FROM notices")]
         self.assertEqual((len(bodies), all(b.isprintable() for b in bodies)), (len(broken), True))
 
+    def test_notice_is_one_line(self):
+        self.put(load("102002"), "a.json")
+        with mock.patch.object(self.store, "add_event", side_effect=ValueError("첫 줄\n둘째 줄")):
+            self.assertEqual(self.ingestor.poll(), Counts(bad=1))
+        self.assertIn("첫 줄?둘째 줄", self.store._rows("SELECT body FROM notices")[0]["body"])
+
     def test_unsavable_file_does_not_stop_the_rest(self):
         self.put(load("102002"), "a.json")
         self.put(b" " * (ingest.MAX_BYTES + 1), "b.json")

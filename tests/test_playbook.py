@@ -117,6 +117,19 @@ class JudgeTest(Base):
                 self.assertEqual(sorted(asked), ["a", "b", "c"])
         self.assertEqual(n, 23)
 
+    def test_evidence_is_the_nearest_alert_of_each_request(self):
+        for r, s in (("a", 0), ("b", 1), ("a", 1.5), ("c", 2)):
+            got = self.judge("100001", IP, sec(s), request_id=r)
+        self.assertEqual(got, ("would_act", "repeat"))
+        ids = [e["alert_id"] for e in self.rows("events", where="seq > 1")]  # 첫 a가 아니라 가까운 a
+        self.assertEqual(json.loads(self.last("decisions")["alert_ids"]), ids)
+
+    def test_many_alerts_of_one_request_do_not_push_others_out(self):
+        for n, r in enumerate(("a", "b", "c", "c", "c")):
+            last = self.add("100001", IP, sec(n), request_id=r)
+        near = self.store.requests_near(IP, stamp(sec(4)), last["seq"], 3)
+        self.assertEqual([r[2] for r in near], ["a", "b", "c"])
+
     def test_three_requests_in_five_minutes(self):
         self.assertEqual(self.judge("100001", IP, sec(0)), ("record", "below_repeat"))
         self.assertEqual(self.judge("100002", IP, sec(10)), ("record", "below_repeat"))
@@ -134,6 +147,8 @@ class JudgeTest(Base):
             self.assertEqual(self.judge("100001", IP, sec(s)), ("record", "below_repeat"))
         self.assertIn("2건", self.last("decisions")["detail"])
         self.assertEqual(self.judge("100001", IP, sec(301)), ("would_act", "repeat"))  # 10, 300, 301초
+        self.judge("100001", IP, sec(9999))
+        self.assertIn("1건", self.last("decisions")["detail"])  # 이 경보가 들지 않은 묶음은 세지 않는다
 
     def test_same_request_is_counted_once(self):
         for rule in ("100001", "100002", "100001", "100001"):

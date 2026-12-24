@@ -190,6 +190,7 @@ class ActTest(ActBase):
             seen = self.action()["effect_at"]
             self.assertIsNotNone(seen)
             read()
+            self.store.set_time(self.action(), "effect_at")  # 두 프로그램이 같이 읽어도 먼저 적은 것이 남는다
             self.assertEqual(self.action()["effect_at"], seen)
 
     def test_accepted_but_released_before_it_was_seen(self):
