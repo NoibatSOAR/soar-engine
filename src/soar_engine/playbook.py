@@ -64,7 +64,7 @@ class Facts:
     released_at: datetime | None = None  # 이 대상을 마지막으로 푼 시각
     requests: list[tuple[str, str, str]] = field(default_factory=list)  # 이 주소의 가까운 웹 공격 요청. requests_near의 답
     open: dict | None = None  # 이 대상에 걸려 있는 조치
-    found_released: dict | None = None  # 풀려 있는 것만 발견하고 누가 풀었는지 모르는 마지막 조치
+    closed_unseen: dict | None = None  # 이 화면 해제로 풀린 것을 모르는 채 닫은 조치
     would: dict | None = None  # 관찰 모드에서 이 실행에 "했을 것"으로 적은 조치
     blocked_ips: int = 0
     suspended: frozenset[str] = frozenset()  # 이 실행에서 정지한 계정들
@@ -155,10 +155,10 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
     """사람이 관리자 화면에서 정지를 풀었다. 엔진이 정지한 계정이면 기록을 닫는다. 오래된 경보여도 한다."""
     action = facts.open
     who = f"푼 사람 {event['actor'] or '모름'}, 주소 {event['src_ip'] or '모름'}"
-    found = facts.found_released
-    if not action and found and at and _time(found["requested_at"]) < at <= _time(found["released_at"]):
-        # 발견한 시각이 아니라 실제로 푼 시각으로 고친다. 그 사이에 난 경보는 풀고 나서 난 것이다
-        return Verdict("notify", "screen_release", who, closes="screen", closing=found)
+    if facts.closed_unseen:
+        # 발견한 시각이 아니라 실제로 푼 시각으로 고친다. 그 사이에 난 경보는 풀고 나서 난 것이다.
+        # 실패로 닫은 것이면 실제로는 정지했던 것이므로 상한에도 세게 된다
+        return Verdict("notify", "screen_release", who, closes="screen", closing=facts.closed_unseen)
     if not action:
         return Verdict("record", "screen_release", f"걸려 있는 엔진의 조치가 없음. {who}")
     if at is None or action["state"] not in ("active", "unknown", "releasing") or at <= _time(action["requested_at"]):
@@ -438,7 +438,7 @@ class Playbook:
         # 걸린 조치를 먼저 읽는다. 뒤에 읽으면 그 사이에 풀렸을 때 푼 시각을 모르는 채 앞선 경보로 다시 조치한다
         found = self.store.open_action(kind, target)
         released = self.store.last_release(kind, target, stamp(now))
-        requests = []
+        requests, screen = [], event["kind"] == "screen_release"
         # 오래된 경보는 judge가 먼저 거르므로 세지 않는다. 꺼져 있던 동안 쌓인 수만 건에서 새 경보가 밀리지 않게 한다
         if event["kind"] == "waf" and at and at >= start and now - at <= self.policy.stale_after:
             requests = self.store.requests_near(target, stamp(at), event["seq"], self.policy.repeat_count)
@@ -447,7 +447,7 @@ class Playbook:
             released_at=_time(released) if released else None,
             requests=requests,
             open=found,
-            found_released=self.store.found_released(kind, target) if event["kind"] == "screen_release" else None,
+            closed_unseen=self.store.closed_unseen(kind, target, stamp(at)) if screen and at else None,
             would=self.store.would_action(run_id, kind, target) if observe else None,
             blocked_ips=self.store.count_ip(run_id if observe else None),
             suspended=frozenset(self.store.suspended_in(run_id, count_would=observe)),

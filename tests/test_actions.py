@@ -523,6 +523,49 @@ class AlreadyTest(ActBase):
         self.assertEqual(self.judge("102050", "user1", t + timedelta(seconds=4), now), ("record", "before_release"))
         self.assertEqual(self.judge("102050", "user1", t + timedelta(seconds=7), now), ("act", "rule"))
 
+    def test_told_who_after_a_newer_action(self):
+        """그 사이에 새 조치가 생겼어도, 앞선 조치를 실제로 푼 시각과 사람을 적는다."""
+        for answer, state in ((Result("refused", error="429"), "failed"), (None, "active")):
+            with self.subTest(state=state):
+                self.setUp()
+                self.account.on.clear()
+                with mock.patch("soar_engine.playbook.stamp", return_value=stamp(self.t + timedelta(seconds=10))):
+                    self.book.confirm(self.action())
+                self.account.answers["block"] = [answer] if answer else []
+                now = self.t + timedelta(seconds=12)
+                self.assertEqual(self.judge("102050", "user1", now), ("act", "rule"))
+                with self.store.db:
+                    self.store.db.execute("UPDATE actions SET requested_at = ? WHERE action_id = 2", (stamp(now),))
+                got = self.judge("102005", "user1", self.t + timedelta(seconds=5), now, actor="admin1")
+                self.assertEqual(got, ("notify", "screen_release"))
+                a, b = self.rows("actions")
+                self.assertEqual((a["released_by"], a["released_at"]), ("admin1", stamp(self.t + timedelta(seconds=5))))
+                self.assertEqual((b["state"], b["released_by"]), (state, None))
+
+    def test_told_it_was_applied_after_all(self):
+        """답을 못 받아 실패로 닫았어도, 화면에서 풀었다는 경보가 오면 정지했던 것으로 고치고 상한에 센다."""
+        self.unknown("block")
+        t = datetime.now(KST)
+        self.account.on.clear()
+        self.assertTrue(self.book.settle(self.action(), 1))
+        self.assertEqual((self.action()["state"], self.store.suspended_in(1, False)), ("failed", set()))
+        after = datetime.now(KST) + timedelta(seconds=5)
+        self.assertEqual(self.judge("102005", "user1", after, actor="admin2")[0], "record")  # 닫은 뒤에 남이 걸었다 푼 것
+        self.assertEqual(self.judge("102005", "user1", t, after, actor="admin1"), ("notify", "screen_release"))
+        a = self.action()
+        self.assertEqual((a["state"], a["released_by"], a["released_at"]), ("released", "admin1", stamp(t)))
+        self.assertEqual(self.store.suspended_in(1, False), {"user1"})
+
+    def test_refused_action_is_not_a_release(self):
+        self.account.on.clear()
+        self.account.answers["block"] = [Result("refused", error="429")]
+        with self.store.db:
+            self.store.db.execute("DELETE FROM actions")
+        self.suspend()
+        now = datetime.now(KST)
+        self.assertEqual(self.judge("102005", "user1", now, actor="admin1"), ("record", "screen_release"))
+        self.assertEqual(self.action()["state"], "failed")
+
     def test_release_is_judged_before_what_came_with_it(self):
         """한꺼번에 받은 경보는 저장된 순서와 상관없이, 푼 뒤에 난 것이면 다시 정지한다."""
         later = [("102050", 7), ("102002", 8)]

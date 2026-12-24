@@ -18,14 +18,16 @@ KST = timezone(timedelta(hours=9))
 # 실제로 걸려 있거나 걸려 있을 수 있는 상태. 같은 대상에 하나만 있을 수 있다
 OPEN = ("planned", "requested", "active", "unknown", "releasing")
 
-# 바뀔 수 있는 길. would_act, failed, released는 끝난 상태다
+# 바뀔 수 있는 길. would_act는 끝난 상태다. 닫은 뒤에 화면 해제 경보가 와서 실제로 언제 누가 풀었는지 알게 되면
+# failed와 released도 그 내용으로 고친다
 MOVES = {
     "planned": {"requested", "failed"},
     "requested": {"active", "failed", "unknown"},
     "active": {"releasing", "released"},
     "unknown": {"active", "failed", "releasing", "released"},
     "releasing": {"active", "unknown", "released"},
-    "released": {"released"},  # 풀린 것을 먼저 발견하고, 누가 언제 풀었는지는 뒤에 온 화면 해제 경보로 안다
+    "failed": {"released"},
+    "released": {"released"},
 }
 
 # 해제하지 않은 것으로 되돌릴 때 비우는 칸. 해제가 거절되면 시도하기 전의 값으로 되돌린다
@@ -289,14 +291,19 @@ class Store:
             (run_id, target_type, target),
         )
 
-    def found_released(self, target_type: str, target: str) -> dict | None:
-        """이 대상의 마지막 조치가, 풀려 있는 것만 발견하고 누가 풀었는지 모르는 것이면 그 조치."""
-        a = self._row(
-            "SELECT * FROM actions WHERE target_type = ? AND target_value = ? AND state != 'would_act'"
+    def closed_unseen(self, target_type: str, target: str, at: str) -> dict | None:
+        """at에 화면에서 푼 것이 맞는데 그것을 모르는 채 닫은 조치.
+
+        풀려 있는 것만 발견해 닫았거나, 답을 못 받고 다시 읽었을 때 이미 풀려 있어 실패로 닫은 것이다.
+        """
+        return self._row(
+            "SELECT * FROM actions a WHERE target_type = :type AND target_value = :target AND requested_at < :at"
+            " AND (state = 'released' AND release_path = 'outside' AND released_at >= :at"
+            " OR state = 'failed' AND doing = 'block' AND :at <="
+            " (SELECT max(t.at) FROM timeline t WHERE t.action_id = a.action_id AND t.what = 'failed'))"
             " ORDER BY action_id DESC LIMIT 1",
-            (target_type, target),
+            {"type": target_type, "target": target, "at": at},
         )
-        return a if a and a["state"] == "released" and a["release_path"] == "outside" else None
 
     def last_release(self, target_type: str, target: str, now: str = "") -> str | None:
         """엔진의 조치를 마지막으로 푼 시각. now를 주면 그때까지 받은, 사람이 화면에서 푼 경보도 본다.
