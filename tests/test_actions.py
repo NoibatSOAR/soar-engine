@@ -1058,7 +1058,7 @@ class ReleaseTest(ActBase):
         for seconds, want in ((29, "unknown"), (31, "released")):
             with self.subTest(seconds=seconds):
                 self.setUp()
-                a, at = self.store.begin_release("A-1", "팀원", "test"), datetime.now(KST)
+                a, at = self.store.begin_release("A-1", "팀원", "test"), datetime.now(KST) - timedelta(milliseconds=500)
                 found = Result("present", at=at + timedelta(seconds=seconds))
                 self.assertEqual(self.store.finish_release(a, Result("accepted", at=at), found), want)
         self.assertEqual(self.store.get_action("A-1")["released_at"], stamp(at))
