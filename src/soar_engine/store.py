@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS events (
 """,
     f"CREATE INDEX IF NOT EXISTS waf_requests ON events (target_value, {AT_SQL}) WHERE kind = 'waf'",
     "CREATE INDEX IF NOT EXISTS screen_releases ON events (target_value) WHERE kind = 'screen_release'",
+    "CREATE INDEX IF NOT EXISTS screen_release_order ON events (seq) WHERE kind = 'screen_release'",
     """
 CREATE TABLE IF NOT EXISTS runs (
     run_id     INTEGER PRIMARY KEY AUTOINCREMENT,

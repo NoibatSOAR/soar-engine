@@ -66,6 +66,19 @@ class Base(unittest.TestCase):
             } | fields)  # fmt: skip
 
 
+class QueueTest(Base):
+    def test_finding_the_next_alert_does_not_scan_them_all(self):
+        """경보가 수만 건 쌓여도 다음 것을 찾는 시간이 늘지 않아야 한다."""
+        ran = []
+        self.store.db.set_trace_callback(ran.append)
+        self.store.next_event()
+        self.store.db.set_trace_callback(None)
+        self.assertEqual(len(ran), 2)
+        for sql in ran:
+            plan = [r[3] for r in self.store.db.execute(f"EXPLAIN QUERY PLAN {sql}")]
+            self.assertRegex(plan[0], r"screen_release_order|SEARCH e USING INTEGER PRIMARY KEY")
+
+
 class JudgeTest(Base):
     """설계 4절의 표. 위에서부터 보고 처음 맞는 줄에서 끝난다."""
 
