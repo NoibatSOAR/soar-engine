@@ -20,6 +20,7 @@ from soar_engine.msgacct import NAME
 from soar_engine.policy import NO_ACCOUNT_RULE, Policy
 from soar_engine.store import (
     NOT_RELEASED,
+    OPEN,
     TOO_EARLY,
     StateChanged,
     Store,
@@ -292,6 +293,8 @@ class Playbook:
                 return self._act(event, v, now)
             if v.outcome == "read":
                 v = self._look(event, v)
+            elif v.closes == "screen":
+                v = self._look_released(v)
             if v:
                 return self._save(event, v, now)
         return self._save(event, Verdict("notify", "state_unreadable"), now)
@@ -354,6 +357,26 @@ class Playbook:
             return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside", closed_at=found.at)
         why = TOO_EARLY if found.status == "absent" else found.error or "읽지 못함"
         return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {why}")
+
+    def _look_released(self, v: Verdict) -> Verdict:
+        """화면 해제로 닫으려는 조치가 정말 풀려 있는지 읽는다. 풀려 있지 않으면 닫지 않고 알리기만 한다.
+
+        푼 시각은 메신저의 시계로, 조치한 시각은 이 서버의 시계로 적힌다. 메신저의 시계가 앞서면 조치하기 전에 푼 것이
+        뒤에 푼 것으로 보인다. 그대로 닫으면 걸려 있는 정지가 "풀림"으로 남고, 그 뒤로는 읽지 않아 바로잡히지 않는다.
+        """
+        a = v.closing
+        module = self.modules.get(a["target_type"])
+        if a["state"] not in OPEN or not module:  # 이미 닫은 조치에 푼 사람을 적는 것이거나, 관찰 모드라 읽지 않는다
+            return v
+        rules = self.policy
+        found = verify(module, a["target_value"], a["rule_number"], "absent", rules.verify_attempts, rules.verify_interval_s)
+        if found.status == "absent" and (a["confirmed_at"] or not just_asked(a, found.at)):
+            return v
+        if found.status == "present":
+            why = "아직 걸려 있어 기록을 닫지 않음. 조치하기 전에 풀었거나, 푼 뒤에 다시 건 것"
+        else:
+            why = f"기록을 닫지 않음. {TOO_EARLY if found.status == 'absent' else found.error or '읽지 못함'}"
+        return replace(v, closes="", detail=f"A-{a['action_id']}, {why}. {v.detail}")
 
     def recover(self) -> None:
         """도중에 꺼졌거나 DB 오류로 멈춘 조치를 정리한다. 요청을 다시 보내지 않는다."""

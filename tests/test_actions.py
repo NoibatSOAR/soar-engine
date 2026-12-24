@@ -549,11 +549,76 @@ class AlreadyTest(ActBase):
     def test_screen_release_during_a_command(self):
         """해제 명령이 도는 중에 화면에서 풀리면 그것으로 닫는다. 명령이 거절돼도 걸려 있는 것으로 돌아가지 않는다."""
         a = self.store.begin_release("A-1", "팀원", "test")
+        self.account.on.clear()
         t = self.t + timedelta(seconds=1)
         self.assertEqual(self.judge("102005", "user1", t, actor="admin1"), ("notify", "screen_release"))
         self.assertEqual(self.store.finish_release(a, Result("refused", error="429")), "released")
         a = self.action()
         self.assertEqual((a["release_path"], a["released_by"], a["error"]), ("screen", "admin1", None))
+
+    def test_screen_release_while_still_suspended(self):
+        """메신저의 시계가 앞서면, 정지하기 전에 푼 것이 뒤에 푼 것으로 보인다. 아직 걸려 있으면 기록을 닫지 않는다."""
+        for before in ("active", "unknown", "releasing"):
+            with self.subTest(before=before):
+                self.setUp()
+                if before == "unknown":
+                    self.unknown("block")
+                elif before == "releasing":
+                    self.store.begin_release("A-1", "팀원", "test")
+                self.account.on["user1"] = None
+                got = self.judge("102005", "user1", self.t + timedelta(seconds=1), actor="admin1")
+                self.assertEqual(got, ("notify", "screen_release"))
+                a, n = self.action(), self.last("notices")
+                self.assertEqual((a["state"], a["released_at"]), (before, None))
+                self.assertIn("A-1, 아직 걸려 있어", n["body"])
+                self.assertIn("admin1", n["body"])
+
+    def test_screen_release_not_read(self):
+        """실제 상태를 읽지 못하면 닫지 않는다. 닫지 않은 것은 다음에 읽어서 바로잡지만 잘못 닫은 것은 그러지 못한다."""
+        self.account.answers["check"] = [Result("unreadable", error="503")] * self.policy.verify_attempts
+        self.account.on.clear()
+        t = self.t + timedelta(seconds=1)
+        self.assertEqual(self.judge("102005", "user1", t, actor="admin1"), ("notify", "screen_release"))
+        self.assertEqual(self.action()["state"], "active")
+        self.assertIn("503", self.last("notices")["body"])
+        self.waited()
+        self.assertEqual(self.book.confirm(self.action()), "absent")
+        self.assertEqual(self.action()["state"], "released")
+
+    def test_screen_release_read_again(self):
+        """한 번 못 읽은 것으로 포기하지 않는다."""
+        self.account.answers["check"] = [Result("unreadable")]
+        self.account.on.clear()
+        self.judge("102005", "user1", self.t + timedelta(seconds=1), actor="admin1")
+        a = self.action()
+        self.assertEqual((a["state"], a["release_path"], a["released_by"]), ("released", "screen", "admin1"))
+
+    def test_screen_release_before_the_request_lands(self):
+        """걸린 것을 본 적이 없고 요청한 지 30초가 안 됐으면, 안 걸려 있어도 정지가 뒤늦게 걸릴 수 있다."""
+        for late, want in ((False, "unknown"), (True, "released")):
+            with self.subTest(late=late):
+                self.setUp()
+                self.unknown("block")
+                self.account.on.clear()
+                asked = datetime.now(KST) - (store.APPLY_WAIT if late else timedelta(0))
+                with self.store.db:
+                    self.store.db.execute("UPDATE actions SET confirmed_at = NULL, requested_at = ?", (stamp(asked),))
+                self.judge("102005", "user1", datetime.now(KST) + timedelta(seconds=1), actor="admin1")
+                self.assertEqual(self.action()["state"], want)
+
+    def test_command_begins_while_reading_a_screen_release(self):
+        """읽는 사이에 해제 명령이 시작되면 새 상태로 다시 판단한다."""
+        for status in ("absent", "present"):
+            with self.subTest(status=status):
+                self.setUp()
+
+                def raced(status=status):
+                    self.store.begin_release("A-1", "팀원", "test")
+                    return Result(status)
+
+                self.account.answers["check"] = [raced] + [Result(status)] * self.policy.verify_attempts
+                got = self.judge("102005", "user1", self.t + timedelta(seconds=1), actor="admin1")
+                self.assertEqual((got, self.rows("decisions")), (("again", "state_changed"), []))
 
     def test_found_released_then_told_who(self):
         """풀린 것을 status가 먼저 발견해도, 실제로 푼 뒤에 난 경보를 버리지 않는다."""
