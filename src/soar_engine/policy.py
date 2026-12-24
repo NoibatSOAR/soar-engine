@@ -2,6 +2,7 @@
 
 import hashlib
 import ipaddress
+import re
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -77,6 +78,12 @@ def _maybe_text(v: object) -> str | None:
     return None if isinstance(v, str) else "글자여야 함"
 
 
+def _host(v: object) -> str | None:
+    # 끝에 붙은 공백처럼 눈에 띄지 않는 글자는 켜진 뒤 첫 조회에서야 오류가 된다
+    good = isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9.-]*", v)
+    return None if good else "서버 이름이나 IPv4 주소여야 함"
+
+
 def _one_of(*allowed: str) -> Callable[[object], str | None]:
     return lambda v: None if v in allowed else f"{', '.join(allowed)} 가운데 하나여야 함"
 
@@ -122,7 +129,7 @@ FIELDS = {
     "messenger.notify_only_rules": _list_of(int),
     "messenger.max_suspend_per_run": _int(1, 100),
     "messenger.exempt_users": _names,
-    "messenger.api.host": _maybe_text,
+    "messenger.api.host": _host,
     "messenger.api.port": _int(1, 65535),
     "messenger.api.ca_file": _maybe_text,
     "messenger.api.timeout_s": _seconds,

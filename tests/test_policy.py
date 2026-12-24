@@ -121,6 +121,11 @@ class PolicyTest(unittest.TestCase):
         # 저장된 경보를 다시 판단할 때는 파일의 모드와 상관없이 관찰 모드로 읽는다
         self.assertEqual(policy.load(self.path, mode="observe").mode, "observe")
 
+    def test_host(self):
+        for host in ("msg-01 ", " ", "msg 01", "https://msg-01", "msg-01:9443", "msg-01\\t"):
+            with self.subTest(host=host):
+                self.assertIn("messenger.api.host", self.problems({'host = ""': f'host = "{host}"'}))
+
     def test_ip_module_is_not_needed_when_ip_rules_only_notify(self):
         text = self.write(RESPOND | {'acl_id = ""': 'acl_id = " "'}).read_text(encoding="utf-8")
         self.path.write_text(re.sub(r'action = "block"', 'action = "notify"', text), encoding="utf-8")
