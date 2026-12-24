@@ -128,9 +128,10 @@ def judge(event: dict, policy: Policy, facts: Facts, now: datetime) -> Verdict:
     if _is_exempt(event, policy):
         return Verdict("notify", "exempt", detail, **evidence)
     if facts.open:
-        return _already(facts.open, policy, at, now)
+        outcome, detail = _already(facts.open, policy, at, now)
+        return Verdict(outcome, "already", detail, **evidence)
     if facts.would:
-        return Verdict("record", "already", f"A-{facts.would['action_id']} 했을 것")
+        return Verdict("record", "already", f"A-{facts.would['action_id']} 했을 것", **evidence)
     if event["target_type"] == "ip" and facts.blocked_ips >= policy.ip_max_active:
         return Verdict("notify", "limit", f"동시에 차단한 주소 {facts.blocked_ips}개", **evidence)
     if event["target_type"] == "account" and target not in facts.suspended:
@@ -184,16 +185,16 @@ def _is_exempt(event: dict, policy: Policy) -> bool:
     return any(ip in net for net in policy.exempt_nets)
 
 
-def _already(action: dict, policy: Policy, at: datetime, now: datetime) -> Verdict:
-    """이미 조치한 대상의 경보. 조치를 확인한 뒤에 난 것이면 실제로 아직 걸려 있는지 읽어 봐야 한다."""
+def _already(action: dict, policy: Policy, at: datetime, now: datetime) -> tuple[str, str]:
+    """이미 조치한 대상의 경보. 조치를 확인한 뒤에 난 것이면 실제로 아직 걸려 있는지 읽어 봐야 한다. 처리와 설명."""
     name, state = f"A-{action['action_id']}", action["state"]
     if state == "active" and at <= _time(action["effect_at"] or action["confirmed_at"]):
-        return Verdict("record", "already", f"{name} 조치를 확인하기 전의 경보")
+        return "record", f"{name} 조치를 확인하기 전의 경보"
     if state == "releasing" and now - _time(action["releasing_at"]) <= RELEASE_WAIT:
-        return Verdict("record", "already", f"{name} 푸는 중")
+        return "record", f"{name} 푸는 중"
     if policy.mode == "observe":
-        return Verdict("record", "already", f"{name} 관찰 모드라 실제 상태는 확인하지 않음")
-    return Verdict("read", "already")
+        return "record", f"{name} 관찰 모드라 실제 상태는 확인하지 않음"
+    return "read", ""
 
 
 def _time(text: str) -> datetime:
@@ -252,7 +253,7 @@ class Playbook:
             if v.outcome == "act":
                 return self._act(event, v, now)
             if v.outcome == "read":
-                v = self._look(event)
+                v = self._look(event, v)
             if v:
                 return self._save(event, v, now)
         return self._save(event, Verdict("notify", "state_unreadable"), now)
@@ -289,8 +290,8 @@ class Playbook:
             self.settle(action, self.policy.verify_attempts)
         return v.outcome, v.reason
 
-    def _look(self, event: dict) -> Verdict | None:
-        """걸려 있는 조치의 실제 상태를 읽는다. None이면 기록이 바뀌었으니 다시 판단하라는 뜻이다."""
+    def _look(self, event: dict, v: Verdict) -> Verdict | None:
+        """걸려 있는 조치의 실제 상태를 읽어 판단 v를 끝맺는다. None이면 기록이 바뀌었으니 다시 판단하라는 뜻이다."""
         a = self.store.open_action(event["target_type"], event["target_value"])
         if not a:
             return None
@@ -300,14 +301,14 @@ class Playbook:
         if a["state"] != "active":
             if self.settle(a, 1) or self.store.get_action(name) != a:  # 내가 못 바꿨어도 noibatctl이 먼저 확정했을 수 있다
                 return None
-            return Verdict("notify", "state_unreadable", name)
+            return replace(v, outcome="notify", reason="state_unreadable", detail=name)
         module = self.modules[a["target_type"]]
         found = call(module.check, a["target_value"], a["rule_number"], broken="unreadable")
         if found.status == "present":
-            return Verdict("notify", "still_after", name)
+            return replace(v, outcome="notify", reason="still_after", detail=name)
         if found.status == "absent":
-            return Verdict("notify", "released_outside", name, closes="outside", closing=a)
-        return Verdict("notify", "state_unreadable", f"{name}, {found.error or '읽지 못함'}")
+            return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside", closing=a)
+        return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {found.error or '읽지 못함'}")
 
     def recover(self) -> None:
         """도중에 꺼졌거나 DB 오류로 멈춘 조치를 정리한다. 요청을 다시 보내지 않는다."""

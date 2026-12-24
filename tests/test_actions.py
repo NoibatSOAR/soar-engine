@@ -1,5 +1,6 @@
 """대응 모드. 가짜 모듈로 조치 순서, 도중에 꺼진 경우, 해제를 본다."""
 
+import json
 import sqlite3
 import unittest
 from dataclasses import replace
@@ -276,6 +277,14 @@ class AlreadyTest(ActBase):
         self.assertEqual(self.again(1), ("notify", "still_after"))
         self.assertEqual(self.log, ["check"])
 
+    def test_evidence_of_what_came_after(self):
+        """조치한 뒤에도 이어진 공격은 그 요청들을 모두 근거로 남긴다."""
+        self.put_action("active", at=self.t, rule_number=10)
+        self.ip.on[IP] = 10
+        got = [self.judge("100001", IP, self.t + timedelta(seconds=n), self.t + timedelta(seconds=9)) for n in (1, 2, 3)]
+        self.assertEqual(got[2], ("notify", "still_after"))
+        self.assertEqual(len(json.loads(self.last("decisions")["alert_ids"])), 3)
+
     def test_released_outside(self):
         self.account.on.clear()
         self.assertEqual(self.again(0.001), ("notify", "released_outside"))
@@ -350,9 +359,9 @@ class AlreadyTest(ActBase):
         """엔진이 실제 상태를 읽으려는 순간 해제가 시작되면, 결과는 그 명령이 적게 둔다."""
         real = self.book._look
 
-        def raced(event):
+        def raced(event, v):
             self.store.begin_release("A-1", "팀원", "test")
-            return real(event)
+            return real(event, v)
 
         with mock.patch.object(self.book, "_look", raced):
             self.assertEqual(self.again(1), ("record", "already"))
