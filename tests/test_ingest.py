@@ -228,6 +228,21 @@ class IngestTest(unittest.TestCase):
         bodies = [n["body"] for n in self.store._rows("SELECT body FROM notices")]
         self.assertEqual((len(bodies), all(b.isprintable() for b in bodies)), (len(broken), True))
 
+    def test_file_set_aside_has_exactly_one_notice(self):
+        """DB가 거절하면 파일을 inbox에 두고, 옮기지 못하면 알림을 되풀이하지 않는다."""
+        self.put(b"{", "a.json")
+        self.store.db.execute("PRAGMA query_only = ON")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.ingestor.poll()
+        self.assertEqual((self.files(), self.files("error")), (["a.json"], []))
+        self.store.db.execute("PRAGMA query_only = OFF")
+        with mock.patch.object(ingest.os, "replace", side_effect=PermissionError):
+            for _ in range(2):
+                self.assertEqual(self.ingestor.poll(), Counts(skipped=1))
+        self.assertEqual(self.ingestor.poll(), Counts(bad=1))
+        self.assertEqual((self.files(), self.files("error")), ([], ["a.json"]))
+        self.assertEqual(len(self.store._rows("SELECT 1 FROM notices")), 1)
+
     def test_notice_is_one_line(self):
         self.put(load("102002"), "a.json")
         with mock.patch.object(self.store, "add_event", side_effect=ValueError("첫 줄\n둘째 줄")):
