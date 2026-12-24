@@ -201,6 +201,13 @@ class JudgeTest(Base):
         self.store.start_run("2차", stamp(T0))
         self.assertEqual(self.judge("102002", "user9", T0), ("would_act", "rule"))
 
+    def test_same_address_is_one_even_after_changing_mode(self):
+        """관찰하다가 대응으로 바꿔 막은 주소를 다시 관찰 모드에서 두 번 세지 않는다."""
+        self.put_action("would_act", "8.8.8.0")
+        self.put_action("active", "8.8.8.0")
+        got = [self.judge("100150", f"8.8.8.{i}", T0)[0] for i in range(1, 6)]
+        self.assertEqual(got, ["would_act"] * 4 + ["notify"])
+
     def test_before_release(self):
         self.put_action("released", released_at=stamp(sec(10)))
         self.assertEqual(self.judge("100150", IP, sec(9.999)), ("record", "before_release"))

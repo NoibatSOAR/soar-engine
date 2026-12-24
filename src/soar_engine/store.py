@@ -281,7 +281,7 @@ class Store:
     def count_ip(self, run_id: int | None) -> int:
         """지금 걸려 있는 IP 차단 수. 실행이 바뀌어도 이어서 센다. run_id를 주면 그 실행의 "했을 것"도 센다."""
         return self.db.execute(
-            "SELECT count(*) FROM actions WHERE target_type = 'ip'"
+            "SELECT count(DISTINCT target_value) FROM actions WHERE target_type = 'ip'"
             f" AND (state IN ({_OPEN_SQL}) OR (state = 'would_act' AND run_id = ?))",
             (run_id,),
         ).fetchone()[0]
