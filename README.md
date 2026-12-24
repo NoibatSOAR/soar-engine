@@ -4,7 +4,7 @@
 
 ## 상태
 
-개발 중입니다. Wazuh 경보를 받아 저장하고, 정책에 따라 기록·알림·자동 조치 가운데 무엇을 할지 판단합니다. 지금은 관찰 모드만 있어 "했을 것"을 적기만 합니다. 실제 차단과 알림 보내기는 아직 없습니다.
+개발 중입니다. Wazuh 경보를 받아 저장하고, 정책에 따라 기록·알림·자동 조치 가운데 무엇을 할지 판단합니다. 관찰 모드에서는 "했을 것"을 적기만 하고, 대응 모드에서는 메신저 계정을 실제로 정지합니다. IP 차단 모듈과 알림 보내기는 아직 없습니다.
 
 ## 실행
 
@@ -62,9 +62,9 @@ DB에 넣은 다음에 파일을 지웁니다. 도중에 꺼졌다 켜져도 경
 | 웹 공격인데 5분 안에 서로 다른 요청이 3건이 안 됨 | 기록 | `below_repeat` |
 | 공인 IPv4 주소나 계정 이름이 아님 | 알림 | `bad_target` |
 | 예외 주소나 예외 계정 | 알림 | `exempt` |
-| 이미 조치한 대상 | 기록 | `already` |
+| 이미 조치한 대상 | 조치를 확인하기 전의 경보면 기록. 뒤의 경보면 실제 상태를 읽어 아직 걸려 있으면 알림, 풀려 있으면 조치 기록을 닫고 알림 | `already`, `still_after`, `released_outside`, `state_unreadable` |
 | 조치 수의 상한에 닿음 | 알림 | `limit` |
-| 여기까지 통과 | 관찰 모드에서는 "했을 것"을 `actions`에 기록 | `repeat`, `rule` |
+| 여기까지 통과 | 관찰 모드에서는 "했을 것"을 `actions`에 기록, 대응 모드에서는 조치 | `repeat`, `rule` |
 
 값을 못 뽑은 이유(`problem`)가 적힌 경보는 어디서 끝나든 알림을 남깁니다. 보낼 알림은 `notices` 테이블에 쌓입니다.
 
@@ -75,6 +75,35 @@ noibatctl replay --from <DB 사본> --out <새 DB> --policy policy.toml --since 
 ```
 
 "지금"을 경보가 난 시각으로 두고 관찰 모드로 처음부터 판단합니다. 원본은 읽기만 하고, 결과는 새 파일에 씁니다. 정책 값을 바꿔 여러 번 돌려 볼 수 있습니다. 엔진이 쓰고 있는 DB는 받지 않으므로 `VACUUM INTO`로 만든 사본을 씁니다.
+
+## 조치
+
+대응 모드(`mode = "respond"`)에서만 합니다. 관찰 모드의 엔진은 조회를 포함해 밖으로 아무 요청도 보내지 않습니다.
+
+```
+조회 → 판단과 "예정" 저장 → "요청함" 저장 → 요청 → 1초 간격으로 5회까지 확인 → "조치됨"
+```
+
+- 저장을 끝낸 뒤에 요청을 보냅니다. 도중에 꺼졌다 켜지면 읽어서 확정하고, 같은 요청을 다시 보내지 않습니다.
+- 끝까지 확인하지 못하면 "결과 불명"(`unknown`)으로 두고 알립니다. 그 대상을 다시 다룰 때 먼저 읽습니다.
+- 메신저 API의 토큰은 환경 변수 `MSG_ENGINE_TOKEN`으로 받습니다. 정책 파일, 명령줄, 로그, DB에 적지 않습니다.
+- IP를 막는 룰이 `action = "block"`이면 `soar_engine/nacl.py`의 `connect(acl_id, region)`을 부릅니다. 이 모듈이 없으면 대응 모드로 켜지지 않습니다. 두 룰을 모두 `"notify"`로 두면 계정 정지만으로 켤 수 있습니다.
+
+### 차단 모듈과 해제
+
+IP와 계정 모듈은 `src/soar_engine/blocker.py`의 `BlockModule`과 같은 모양입니다. 해제 명령은 이 순서로 부릅니다.
+
+```python
+a = store.get_action("A-12")                       # 없으면 None
+store.begin_release("A-12", 푼_사람, 이유)          # 걸려 있는 조치가 아니면 False. 그러면 여기서 끝낸다
+module = connect(rules, {a["target_type"]})[a["target_type"]]
+result = module.release(a["target_value"], a["rule_number"])
+if result.status in ("accepted", "already_absent", "no_answer"):
+    result = verify(module, a["target_value"], a["rule_number"], "absent")
+store.finish_release("A-12", result)                # 바뀐 상태를 돌려주고 알림을 남긴다
+```
+
+명령이 도중에 꺼지면 1분 뒤에 엔진이 읽어서 확정합니다.
 
 ## 테스트
 

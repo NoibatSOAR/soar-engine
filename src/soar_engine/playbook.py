@@ -2,23 +2,26 @@
 
 judge는 계산만 한다. 경보, 정책, DB에서 읽은 기록, 지금 시각을 받아 결과를 돌려주고
 네트워크와 시계를 쓰지 않는다. 그래서 저장된 경보를 나중에 다시 돌려도 같은 답이 나온다.
+
+조치는 조회 → 판단과 "예정" 저장 → "요청함" 저장 → 요청 → 확인 순서로 한다. 저장을 끝낸 뒤에 요청을 보내므로
+언제 꺼져도 무엇을 하던 중인지 DB에 남는다. 다시 켜지면 읽어서 확정할 뿐 요청을 다시 보내지 않는다.
 """
 
 import ipaddress
 import logging
-import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
+from soar_engine.blocker import BlockModule, Result, call, verify
+from soar_engine.msgacct import NAME
 from soar_engine.policy import Policy
-from soar_engine.store import StateChanged, Store, stamp
+from soar_engine.store import NOT_RELEASED, StateChanged, Store, action_notice, stamp, unsure_notice
 
 log = logging.getLogger("soar_engine.playbook")
 
-ACCOUNT = re.compile(r"[a-z0-9_]{3,32}")  # 메신저가 받아 주는 계정 이름
 RELEASE_WAIT = timedelta(seconds=60)  # 해제 명령이 보통 이 안에 끝난다. 넘으면 도중에 꺼진 것으로 본다
 
 REASONS = {
@@ -35,7 +38,13 @@ REASONS = {
     "bad_target": "조치할 수 없는 대상",
     "exempt": "엔진이 조치하지 않는 예외 대상",
     "already": "이미 조치한 대상",
+    "still_after": "조치한 뒤에도 계속됨",
+    "released_outside": "엔진 밖에서 풀려 있음. 다음 경보부터 다시 판단함",
+    "state_unreadable": "앞선 조치가 걸려 있는지 확인하지 못해 새로 조치하지 않음",
     "limit": "조치 수의 상한에 닿음",
+    "already_outside": "이미 엔진 밖에서 조치됨",
+    "no_free_number": "쓸 수 있는 규칙 번호가 없어 막지 못함",
+    "lookup_failed": "지금 상태를 읽지 못해 조치하지 않음",
     "repeat": "공격 요청 반복",
     "rule": "한 건으로 조치하는 룰",
     "problem": "경보에서 값을 뽑지 못했거나 믿기 어려움",
@@ -63,7 +72,7 @@ class Verdict:
     detail: str = ""
     alert_ids: tuple[str, ...] = ()  # 비우면 판단한 경보 하나
     first_at: str | None = None
-    closes: bool = False  # 걸려 있는 조치를 "화면에서 풀림"으로 닫는다
+    closes: str = ""  # 걸려 있는 조치를 풀린 것으로 닫는다. screen은 관리자 화면, outside는 그 밖에서 풀림
 
 
 def time_of(event: dict) -> datetime | None:
@@ -139,7 +148,7 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
         return Verdict("record", "screen_release", f"엔진이 정지한 계정이 아님. {who}")
     if at is None or action["state"] not in ("active", "unknown") or at <= _time(action["requested_at"]):
         return Verdict("record", "screen_release", f"A-{action['action_id']}과 맞지 않음. {who}")
-    return Verdict("notify", "screen_release", who, closes=True)
+    return Verdict("notify", "screen_release", who, closes="screen")
 
 
 def _burst(facts: Facts, at: datetime, window: timedelta, count: int) -> list[tuple[str, str]]:
@@ -159,7 +168,7 @@ def _burst(facts: Facts, at: datetime, window: timedelta, count: int) -> list[tu
 
 def _bad_target(event: dict) -> str:
     if event["target_type"] == "account":
-        return "" if ACCOUNT.fullmatch(event["target_value"]) else "계정 이름이 될 수 없는 글자"
+        return "" if NAME.fullmatch(event["target_value"]) else "계정 이름이 될 수 없는 글자"
     ip = ipaddress.ip_address(event["target_value"])
     # is_global은 멀티캐스트에도 참이라 따로 본다
     return "" if ip.version == 4 and ip.is_global and not ip.is_multicast else "공인 IPv4 주소가 아님"
@@ -197,13 +206,15 @@ def label(event: dict) -> str:
 
 
 class Playbook:
-    def __init__(self, store: Store, policy: Policy):
-        self.store, self.policy = store, policy
+    def __init__(self, store: Store, policy: Policy, modules: dict[str, BlockModule] | None = None):
+        """modules는 대상 종류(ip, account)마다 부를 모듈. 관찰 모드에서는 비워 두며, 그러면 밖으로 요청하지 않는다."""
+        self.store, self.policy, self.modules = store, policy, modules or {}
         self.run = store.current_run() or store.start_run("첫 실행")
 
     def step(self, stopping: Callable[[], bool] = lambda: False) -> Counter:
         """아직 판단하지 않은 경보를 저장한 순서대로 모두 판단한다. DB 오류는 그대로 올린다."""
         done: Counter = Counter()
+        self.recover()
         while not stopping() and (event := self.store.next_event()):
             done[self.handle(event)] += 1
         return done
@@ -220,11 +231,123 @@ class Playbook:
                 raise
             # 여기서 꺼지면 다시 켜질 때마다 같은 경보에서 꺼져 뒤의 경보가 모두 막힌다
             log.exception("판단하다가 오류: 경보 %s", event["alert_id"])
-            return self._save(event, Verdict("notify", "error", f"{type(e).__name__}: {e}"[:200]), now)
+            v = Verdict("notify", "error", f"{type(e).__name__}: {e}"[:200])
+            if self.store.is_decided(event["alert_id"]):  # 조치하던 중이었다. 조치는 다음에 읽어서 확정한다
+                self.store.add_notice(self._notice(event, v, now))
+                return v.outcome, v.reason
+            return self._save(event, v, now)
 
     def _handle(self, event: dict, now: datetime) -> tuple[str, str]:
         self.run = self.store.current_run()  # noibatctl이 새 실행을 시작했을 수 있다
-        return self._save(event, judge(event, self.policy, self._facts(event), now), now)
+        for _ in range(5):
+            v = judge(event, self.policy, self._facts(event), now)
+            if v.outcome == "act":
+                return self._act(event, v, now)
+            if v.outcome == "read":
+                v = self._look(event)
+            if v:
+                return self._save(event, v, now)
+        return self._save(event, Verdict("notify", "state_unreadable"), now)
+
+    # ---- 조치. 대응 모드에서만 온다
+    def _act(self, event: dict, v: Verdict, now: datetime) -> tuple[str, str]:
+        kind, target = event["target_type"], event["target_value"]
+        module = self.modules[kind]
+        found = call(module.lookup, target, broken="unreadable")
+        if found.status != "not_blocked" or (kind == "ip" and found.free_number is None):
+            outcome, reason = {
+                "blocked": ("record", "already_outside"),
+                "protected": ("notify", "exempt"),
+                "no_account": ("notify", "bad_target"),
+                "no_free_number": ("notify", "no_free_number"),
+            }.get(found.status, ("notify", "lookup_failed"))
+            detail = ", ".join(x for x in (v.detail, found.error) if x)
+            return self._save(event, replace(v, outcome=outcome, reason=reason, detail=detail), now)
+
+        action = self._new_action(event, v, "planned", now)
+        action |= {"rule_number": found.free_number, "before_state": found.status}
+        action_id = self._write(event, v, now, action)
+        self.store.change_state(action_id, "planned", "requested", requested_at=stamp())
+        sent = call(module.block, target, found.free_number, broken="no_answer")
+        action = self.store.get_action(f"A-{action_id}")
+        if sent.status == "refused":
+            why = f"[실패] {{}} 하지 못했습니다. {sent.error or '거절됨'}"
+            self.store.change_state(
+                action_id, "requested", "failed", action_notice(action, "failed", "block", why), error=sent.error
+            )
+        else:
+            self._settle(action, self.policy.verify_attempts)
+        return v.outcome, v.reason
+
+    def _look(self, event: dict) -> Verdict | None:
+        """걸려 있는 조치의 실제 상태를 읽는다. None이면 기록이 바뀌었으니 다시 판단하라는 뜻이다."""
+        a = self.store.open_action(event["target_type"], event["target_value"])
+        if not a:
+            return None
+        name = f"A-{a['action_id']}"
+        if a["state"] != "active":
+            return None if self._settle(a, 1) else Verdict("notify", "state_unreadable", name)
+        module = self.modules[a["target_type"]]
+        found = call(module.check, a["target_value"], a["rule_number"], broken="unreadable")
+        if found.status == "present":
+            return Verdict("notify", "still_after", name)
+        if found.status == "absent":
+            return Verdict("notify", "released_outside", name, closes="outside")
+        return Verdict("notify", "state_unreadable", f"{name}, {found.error or '읽지 못함'}")
+
+    def recover(self) -> None:
+        """도중에 꺼졌거나 DB 오류로 멈춘 조치를 정리한다. 요청을 다시 보내지 않는다."""
+        for a in self.store.actions_in("planned", "requested", "releasing"):
+            if a["state"] == "releasing":  # 해제 명령이 아직 하고 있을 수 있다
+                if a["target_type"] not in self.modules:
+                    continue
+                if datetime.now().astimezone() - _time(a["releasing_at"]) <= RELEASE_WAIT:
+                    continue
+            log.warning("끝나지 않은 조치를 확인함: A-%d, %s", a["action_id"], a["state"])
+            self._settle(a, self.policy.verify_attempts)
+
+    def _settle(self, a: dict, attempts: int) -> bool:
+        """결과를 모르는 조치를 읽어서 확정한다. 상태가 바뀌었으면 True."""
+        state, action_id, change = a["state"], a["action_id"], self.store.change_state
+        if state == "planned":
+            why = "요청 전에 꺼짐"
+            note = action_notice(a, "failed", "block", f"[실패] {{}} 하지 못했습니다. {why}")
+            return change(action_id, state, "failed", note, error=why)
+
+        doing = a["doing"] if state == "unknown" else "release" if state == "releasing" else "block"
+        want = "present" if doing == "block" else "absent"
+        if module := self.modules.get(a["target_type"]):
+            found = verify(module, a["target_value"], a["rule_number"], want, attempts, self.policy.verify_interval_s)
+        else:
+            found = Result("unreadable", error="관찰 모드라 확인하지 않음")
+
+        if state == "releasing":
+            return self.store.finish_release(f"A-{action_id}", found) != state
+        if doing == "block" and found.status == "present":
+            at = stamp()
+            effect = {"effect_at": at} if found.cleared else {}
+            return change(action_id, state, "active", self._active_notice(a, found), confirmed_at=at, error=None, **effect)
+        if state == "unknown" and doing == "release" and found.status == "present":
+            note = action_notice(a, "release_failed", "release", "[해제 실패] {} 하였으나 아직 걸려 있습니다.")
+            return change(action_id, state, "active", note, **NOT_RELEASED)
+        if state == "unknown" and doing == "release" and found.status == "absent":
+            note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
+            return change(action_id, state, "released", note, released_at=stamp())
+        if state == "unknown" and found.status == "absent":
+            note = action_notice(a, "failed", "block", "[실패] {} 하였으나 걸려 있지 않습니다.")
+            return change(action_id, state, "failed", note)
+        if state == "unknown":
+            return False
+        error = found.error or "다시 읽었으나 걸려 있지 않음"
+        return change(action_id, state, "unknown", unsure_notice(a, "block", error), doing="block", error=error)
+
+    def _active_notice(self, a: dict, found: Result) -> dict:
+        text = "[조치됨] {} 확인했습니다."
+        if found.cleared is False:
+            text += " 연결이 모두 끊긴 것은 아직 확인하지 못했습니다."
+        if self.store.last_release(a["target_type"], a["target_value"]):
+            text += " 해제 후 재발입니다."
+        return action_notice(a, "active", "block", text)
 
     def _facts(self, event: dict) -> Facts:
         kind, target, at = event["target_type"], event["target_value"], time_of(event)
@@ -247,18 +370,27 @@ class Playbook:
         )
 
     def _save(self, event: dict, v: Verdict, now: datetime) -> tuple[str, str]:
-        action = close = None
-        if v.outcome == "would_act":
-            action = self._new_action(event, v, "would_act", now)
+        """여기서 끝나는 판단을 저장한다. 처리와 이유를 돌려준다."""
+        self._write(event, v, now, self._new_action(event, v, "would_act", now) if v.outcome == "would_act" else None)
+        return v.outcome, v.reason
+
+    def _write(self, event: dict, v: Verdict, now: datetime, action: dict | None) -> int | None:
+        close = None
         if v.closes:
             old = self.store.open_action(event["target_type"], event["target_value"])
+            if not old:
+                raise StateChanged
+            screen = v.closes == "screen"
             close = (old["action_id"], old["state"], {
-                "released_at": stamp(time_of(event)), "release_path": "screen",
-                "released_by": event["actor"], "release_reason": "false_positive_screen",
+                "released_at": stamp(time_of(event) if screen else None), "release_path": v.closes,
+                "released_by": event["actor"] if screen else None,
+                "release_reason": "false_positive_screen" if screen else None,
             })  # fmt: skip
-        self.store.save_decision(self._decision(event, v, now), self._notice(event, v, now), action, close)
+        action_id = self.store.save_decision(
+            self._decision(event, v, now), self._notice(event, v, now), action, close
+        )
         log.info("판단: 경보 %s, 룰 %s, %s (%s)", event["alert_id"], event["rule_id"], v.outcome, v.reason)
-        return v.outcome, v.reason
+        return action_id
 
     def _decision(self, event: dict, v: Verdict, now: datetime) -> dict:
         return {

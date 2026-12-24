@@ -1,23 +1,27 @@
-"""엔진의 반복. 0.5초마다 inbox를 확인해 경보를 저장하고, 정책이 있으면 판단한다.
+"""엔진의 반복. 0.5초마다 inbox를 확인해 경보를 저장하고, 정책이 있으면 판단하고 조치한다.
 
 종료 코드: 0 정상, 1 DB나 inbox를 열지 못함(기다리면 풀릴 수 있음), 2 설정이 틀림(다시 켜도 같음).
 """
 
 import argparse
+import importlib
 import logging
+import os
 import signal
 import sqlite3
 import time
 from collections import Counter
 from pathlib import Path
 
-from soar_engine import policy
+from soar_engine import msgacct, policy
+from soar_engine.blocker import BlockModule
 from soar_engine.ingest import Ingestor
 from soar_engine.playbook import Playbook
 from soar_engine.store import Store
 
 log = logging.getLogger("soar_engine")
 INTERVAL_S = 0.5
+TOKEN_ENV = "MSG_ENGINE_TOKEN"  # 메신저 API의 토큰. 정책 파일이나 명령줄에 적지 않는다
 RETRY_S = 5.0  # DB나 inbox에 닿지 못했을 때 쉬는 시간
 
 
@@ -49,6 +53,27 @@ def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop) -> None:
         stop.wait(wait)
 
 
+def connect(rules: policy.Policy, kinds: set[str]) -> dict[str, BlockModule]:
+    """대상 종류(ip, account)마다 부를 모듈을 만든다. 설정이 틀렸으면 PolicyError. 아직 아무 요청도 보내지 않는다."""
+    modules: dict[str, BlockModule] = {}
+    problems = []
+    if "account" in kinds:
+        try:
+            modules["account"] = msgacct.MessengerAccounts(
+                rules.api_host, rules.api_port, rules.api_ca_file, os.environ.get(TOKEN_ENV, ""), rules.api_timeout_s
+            )
+        except (OSError, ValueError) as e:  # 인증서 파일이 없거나 읽을 수 없음, 토큰이 없음
+            problems.append(f"메신저 API를 준비하지 못함({rules.api_ca_file}, 환경 변수 {TOKEN_ENV}): {e}")
+    if "ip" in kinds:
+        try:
+            modules["ip"] = importlib.import_module("soar_engine.nacl").connect(rules.acl_id, rules.region)
+        except Exception as e:  # 모듈이 없거나 AWS 설정이 틀림
+            problems.append(f"IP 차단 모듈을 준비하지 못함: {type(e).__name__}: {e}")
+    if problems:
+        raise policy.PolicyError(problems)
+    return modules
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="soar-engine", description="Wazuh 경보 파일을 받아 저장하고 판단한다")
     p.add_argument("--inbox", type=Path, help="경보 파일이 놓이는 폴더")
@@ -63,12 +88,12 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--inbox와 --db가 필요함")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-    rules = None
+    rules, modules = None, {}
     if args.policy:
         try:
             rules = policy.load(args.policy)
             if rules.mode == "respond":
-                raise policy.PolicyError(["mode: 대응 모드는 아직 만들지 않음"])
+                modules = connect(rules, {"account", "ip"} if rules.blocks_ip else {"account"})
         except policy.PolicyError as e:
             for problem in e.problems:
                 log.error("정책 파일이 틀림: %s", problem)
@@ -80,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         store = Store(args.db)
         ingestor = Ingestor(args.inbox, store)
-        playbook = Playbook(store, rules) if rules else None
+        playbook = Playbook(store, rules, modules) if rules else None
         if playbook:
             store.note("engine_start", f"모드 {rules.mode}, 정책 {rules.version} ({rules.digest})")
     except (sqlite3.Error, OSError) as e:

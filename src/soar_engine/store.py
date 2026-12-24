@@ -6,9 +6,12 @@ DB의 시각은 모두 한국 시간이고 길이가 같아 글자로 견주어�
 """
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from soar_engine.blocker import Result
 
 KST = timezone(timedelta(hours=9))
 
@@ -23,6 +26,9 @@ MOVES = {
     "unknown": {"active", "failed", "releasing", "released"},
     "releasing": {"active", "unknown", "released"},
 }
+
+# 해제하지 않은 것으로 되돌릴 때 비우는 칸
+NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", "release_path", "released_by", "release_reason"))
 
 _AT_SQL = "coalesce(occurred_at, alerted_at)"  # 경보가 난 시각
 _OPEN_SQL = ", ".join(f"'{s}'" for s in OPEN)
@@ -75,7 +81,8 @@ CREATE TABLE IF NOT EXISTS actions (
     confirmed_at   TEXT,                              -- 다시 읽어 걸린 것을 확인한 시각
     effect_at      TEXT,                              -- 연결이 모두 끊긴 것까지 확인한 시각. IP는 볼 수 없어 NULL
     releasing_at   TEXT,
-    release_from   TEXT,                              -- 해제하기 전 상태. 결과 불명이 차단인지 해제인지도 이것으로 안다
+    release_from   TEXT,                              -- 해제하기 전 상태. 해제가 거절되면 이 상태로 돌아간다
+    doing          TEXT,                              -- 결과 불명이 된 요청. block 또는 release
     released_at    TEXT,
     release_path   TEXT,                              -- command, screen, outside
     released_by    TEXT,
@@ -271,6 +278,13 @@ class Store:
         )
         return {r[0] for r in rows}
 
+    def actions_in(self, *states: str) -> list[dict]:
+        marks = ", ".join("?" * len(states))
+        return self._rows(f"SELECT * FROM actions WHERE state IN ({marks}) ORDER BY action_id", states)
+
+    def is_decided(self, alert_id: str) -> bool:
+        return self._row("SELECT 1 FROM decisions WHERE alert_id = ?", (alert_id,)) is not None
+
     # ---- 판단과 조치
     def save_decision(
         self, decision: dict, notice: dict | None = None, action: dict | None = None, close: tuple | None = None
@@ -305,8 +319,51 @@ class Store:
         with self.db:
             moved = self._move(action_id, state, to, stamp(), **fields)
             if moved and notice:
-                self._insert("notices", notice | {"action_id": action_id})
+                self._insert("notices", notice)
         return moved
+
+    def add_notice(self, notice: dict) -> None:
+        with self.db:
+            self._insert("notices", notice)
+
+    # ---- 해제. noibatctl release가 get_action, begin_release, finish_release 순서로 부른다
+    def get_action(self, ref: str) -> dict | None:
+        """A-12 같은 조치 번호로 찾는다. target_type, target_value, rule_number, state 등이 들어 있다. 없으면 None."""
+        m = re.fullmatch(r"A-([0-9]{1,9})", ref.strip(), re.I)
+        return self._row("SELECT * FROM actions WHERE action_id = ?", (int(m[1]),)) if m else None
+
+    def begin_release(self, ref: str, by: str, reason: str) -> bool:
+        """해제를 요청하기 직전에 적는다. 걸려 있는 조치(active, unknown)가 아니면 바꾸지 않고 False."""
+        a = self.get_action(ref)
+        if not a or a["state"] not in ("active", "unknown"):
+            return False
+        return self.change_state(
+            a["action_id"], a["state"], "releasing", releasing_at=stamp(), release_from=a["state"],
+            release_path="command", released_by=by, release_reason=reason,
+        )  # fmt: skip
+
+    def finish_release(self, ref: str, result: Result) -> str:
+        """해제의 결과를 적고 알림을 남긴다. 바뀐 상태를 돌려준다.
+
+        result는 verify(…, "absent")의 답이다. 모듈의 release가 refused나 mismatch면 verify 없이 그 답을 넘긴다.
+        """
+        a = self.get_action(ref)
+        if a["state"] != "releasing":
+            return a["state"]  # 1분 넘게 걸려 엔진이 먼저 확정했다
+        if result.status == "absent":
+            to, fields = "released", {"released_at": stamp()}
+            who = f"푼 사람 {a['released_by']}, 이유 {a['release_reason']}"
+            note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
+        elif result.status == "refused":
+            to = a["release_from"]
+            fields = NOT_RELEASED if to == "active" else {"releasing_at": None}
+            why = result.error or "거절됨"
+            note = action_notice(a, "release_failed", "release", f"[해제 실패] {{}} 하지 못했습니다. {why}")
+        else:
+            to, fields = "unknown", {"doing": "release"}
+            note = unsure_notice(a, "release", result.error)
+        self.change_state(a["action_id"], "releasing", to, note, error=result.error, **fields)
+        return self.get_action(ref)["state"]
 
     def _move(self, action_id: int, state: str, to: str, at: str, **fields: object) -> bool:
         if to not in MOVES.get(state, ()):
@@ -323,6 +380,36 @@ class Store:
             {"at": at, "what": to, "action_id": action_id, "from_state": state, "detail": fields.get("error")},
         )
         return True
+
+
+# 대상 종류와 한 일에 따라 알림에 쓰는 말
+WORDS = {
+    ("ip", "block"): "차단을",
+    ("account", "block"): "계정 정지를",
+    ("ip", "release"): "차단 해제를",
+    ("account", "release"): "계정 정지 해제를",
+}
+
+
+def action_notice(action: dict, reason: str, doing: str, text: str) -> dict:
+    """조치의 결과 알림. 묶지 않고 하나씩 보낸다. 글의 {}에는 대상과 한 일이 들어간다."""
+    rule = f", 규칙 {action['rule_number']}번" if action["rule_number"] is not None else ""
+    what = f"{action['target_value']} {WORDS[action['target_type'], doing]}"
+    return {
+        "created_at": stamp(),
+        "reason": reason,
+        "target_type": action["target_type"],
+        "target_value": action["target_value"],
+        "action_id": action["action_id"],
+        "body": f"{text.replace('{}', what, 1)} (A-{action['action_id']}{rule})",
+        "bundle": 0,
+    }
+
+
+def unsure_notice(action: dict, doing: str, error: str | None) -> dict:
+    why = f" 마지막 응답: {error}." if error else ""
+    text = f"[결과 불명] {{}} 하였으나 확인이 필요합니다.{why} soc-01에서 noibatctl status로 확인하세요."
+    return action_notice(action, "unknown", doing, text)
 
 
 class StateChanged(Exception):

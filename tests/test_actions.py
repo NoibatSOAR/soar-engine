@@ -1,0 +1,454 @@
+"""대응 모드. 가짜 모듈로 조치 순서, 도중에 꺼진 경우, 해제를 본다."""
+
+import sqlite3
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta
+from unittest import mock
+
+from soar_engine import blocker
+from soar_engine.blocker import Result, verify
+from soar_engine.playbook import Playbook
+from soar_engine.store import KST, stamp
+from tests.test_playbook import IP, IP2, Base
+
+
+class Fake:
+    """실제 상태를 on에 들고 있는 모듈. answers에 넣은 답이나 예외는 상태보다 먼저 쓴다."""
+
+    def __init__(self, log, ip):
+        self.log, self.ip, self.on, self.answers = log, ip, {}, {}
+
+    def _do(self, name, target, real):
+        self.log.append(name)
+        queue = self.answers.get(name)
+        answer = queue.pop(0) if queue else real
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer() if callable(answer) else answer
+
+    def lookup(self, target):
+        free = next(n for n in range(10, 51) if n not in self.on.values()) if self.ip else None
+        return self._do("lookup", target, lambda: (
+            Result("blocked", rule_number=self.on[target]) if target in self.on
+            else Result("not_blocked", free_number=free)
+        ))  # fmt: skip
+
+    def block(self, target, number):
+        def real():
+            self.on[target] = number
+            return Result("accepted")
+
+        return self._do("block", target, real)
+
+    def check(self, target, number):
+        cleared = None if self.ip else True
+        there = target in self.on and self.on[target] == number
+        return self._do("check", target, lambda: Result("present", cleared=cleared) if there else Result("absent"))
+
+    def release(self, target, number):
+        return self._do("release", target, lambda: Result("accepted" if self.on.pop(target, 0) != 0 else "already_absent"))
+
+
+class ActBase(Base):
+    mode = "respond"
+
+    def setUp(self):
+        super().setUp()
+        self.log = []
+        self.ip, self.account = Fake(self.log, True), Fake(self.log, False)
+        self.restart()
+        patch = mock.patch.object(blocker.time, "sleep")
+        self.sleep = patch.start()
+        self.addCleanup(patch.stop)
+
+    def restart(self):
+        self.book = Playbook(self.store, self.policy, {"ip": self.ip, "account": self.account})
+
+    def action(self):
+        return self.last("actions")
+
+    def states(self, action_id=1):
+        return [t["what"] for t in self.rows("timeline", where=f"action_id = {action_id}")]
+
+    def suspend(self, user="user1", at=None):
+        """지금 난 경보로 계정을 정지한다."""
+        return self.judge("102002", user, at or datetime.now(KST))
+
+
+class ActTest(ActBase):
+    def test_account(self):
+        self.assertEqual(self.suspend(), ("act", "rule"))
+        self.assertEqual(self.log, ["lookup", "block", "check"])
+        a = self.action()
+        self.assertEqual((a["state"], a["rule_number"], a["before_state"]), ("active", None, "not_blocked"))
+        self.assertTrue(a["planned_at"] <= a["requested_at"] <= a["confirmed_at"] == a["effect_at"])
+        self.assertEqual(self.states(), ["planned", "requested", "active"])
+        self.assertEqual(self.last("decisions")["action_id"], a["action_id"])
+        n = self.rows("notices")
+        self.assertEqual(len(n), 1)
+        self.assertEqual((n[0]["reason"], n[0]["bundle"], n[0]["action_id"]), ("active", 0, 1))
+        self.assertEqual(n[0]["body"], "[조치됨] user1 계정 정지를 확인했습니다. (A-1)")
+        self.sleep.assert_not_called()
+
+    def test_ip_uses_the_free_number(self):
+        self.ip.on["9.9.9.9"] = 10
+        self.assertEqual(self.judge("100150", IP, datetime.now(KST)), ("act", "rule"))
+        a = self.action()
+        self.assertEqual((a["state"], a["rule_number"], self.ip.on[IP]), ("active", 11, 11))
+        self.assertIsNone(a["effect_at"])  # 공격이 멈췄는지는 관제 서버에서 볼 수 없다
+        self.assertIn("규칙 11번", self.last("notices")["body"])
+
+    def test_saved_before_request(self):
+        """요청을 보내는 순간에는 무엇을 하려는지가 이미 저장돼 있어야 한다."""
+        seen = []
+
+        def look():
+            seen.append((self.action()["state"], self.action()["rule_number"], self.store.db.in_transaction))
+            self.ip.on[IP] = 10
+            return Result("accepted")
+
+        self.ip.answers["block"] = [look]
+        self.judge("100150", IP, datetime.now(KST))
+        self.assertEqual(seen, [("requested", 10, False)])
+
+    def test_lookup_answers(self):
+        for i, (answer, want) in enumerate([
+            (Result("blocked"), ("record", "already_outside")),
+            (Result("protected", error="owner"), ("notify", "exempt")),
+            (Result("no_account", error="pending"), ("notify", "bad_target")),
+            (Result("unreadable", error="x"), ("notify", "lookup_failed")),
+            (RuntimeError("모듈의 버그"), ("notify", "lookup_failed")),
+            (Result("새 값"), ("notify", "lookup_failed")),
+        ]):  # fmt: skip
+            self.account.answers["lookup"] = [answer]
+            with self.subTest(answer=answer), mock.patch.object(blocker.log, "exception"):
+                self.assertEqual(self.suspend(f"user{i}"), want)
+        self.ip.answers["lookup"] = [Result("no_free_number"), Result("not_blocked")]
+        self.assertEqual(self.judge("100150", IP, datetime.now(KST)), ("notify", "no_free_number"))
+        self.assertEqual(self.judge("100150", IP, datetime.now(KST)), ("notify", "lookup_failed"))
+        self.assertNotIn("block", self.log)
+        self.assertEqual(self.rows("actions"), [])
+
+    def test_refused(self):
+        self.account.answers["block"] = [Result("refused", error="429 rate_limited, 59초 뒤에 다시 받음")]
+        self.suspend()
+        self.assertEqual((self.action()["state"], self.log), ("failed", ["lookup", "block"]))
+        self.assertIn("59초", self.last("notices")["body"])
+        self.assertEqual(self.suspend(), ("act", "rule"))  # 바뀐 것이 없으므로 다음 경보로 다시 한다
+        self.assertEqual(self.action()["state"], "active")
+
+    def test_no_answer_is_read_not_sent_again(self):
+        def lost():  # 정지는 됐는데 응답을 받지 못했다
+            self.account.on["user1"] = None
+            return Result("no_answer", error="응답 없음")
+
+        self.account.answers["block"] = [lost]
+        self.suspend()
+        self.assertEqual((self.action()["state"], self.log), ("active", ["lookup", "block", "check"]))
+
+    def test_module_that_raises_is_read_not_trusted(self):
+        """약속과 달리 예외가 나도, 보내졌을 수 있으므로 읽어서 확정한다."""
+
+        def broken():
+            self.account.on["user1"] = None
+            raise RuntimeError("모듈의 버그")
+
+        self.account.answers["block"] = [broken]
+        with self.assertLogs("soar_engine.blocker", "ERROR"):
+            self.suspend()
+        self.assertEqual((self.action()["state"], self.log.count("block")), ("active", 1))
+
+    def test_confirmed_late(self):
+        self.account.answers["check"] = [Result("absent"), Result("unreadable"), Result("present", cleared=False)]
+        self.suspend()
+        self.assertEqual((self.action()["state"], self.log.count("check")), ("active", 4))
+        self.assertEqual([c.args for c in self.sleep.call_args_list], [(1.0,)] * 3)
+
+    def test_suspended_but_still_connected(self):
+        self.account.answers["check"] = [Result("present", cleared=False)] * 5
+        self.suspend()
+        self.assertEqual((self.action()["state"], self.action()["effect_at"]), ("active", None))
+        self.assertIn("끊긴 것은 아직", self.last("notices")["body"])
+
+    def test_not_confirmed(self):
+        for i, answer in enumerate((Result("absent"), Result("unreadable", error="시간 초과"), OSError("버그"))):
+            self.account.answers["check"] = [answer] * 5
+            with self.subTest(answer=answer), mock.patch.object(blocker.log, "exception"):
+                self.suspend(f"user{i}")
+                self.assertEqual((self.action()["state"], self.action()["doing"]), ("unknown", "block"))
+                self.assertIn("[결과 불명]", self.last("notices")["body"])
+        self.assertEqual((self.log.count("block"), self.log.count("check")), (3, 15))
+
+    def test_limits_count_released_accounts_but_not_failed(self):
+        self.account.answers["block"] = [Result("refused")]
+        self.suspend("user0")
+        for i in (1, 2, 3):
+            self.assertEqual(self.suspend(f"user{i}")[0], "act")
+        self.put_release("A-2")
+        self.assertEqual(self.suspend("user4"), ("notify", "limit"))
+        self.assertEqual(self.suspend("user1")[0], "act")  # 이미 센 계정은 다시 정지할 수 있다
+        for i in range(5):
+            self.assertEqual(self.judge("100150", f"8.8.8.{i}", datetime.now(KST))[0], "act")
+        self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
+        self.store.start_run("다음 실행")  # IP는 실행이 바뀌어도 걸려 있는 수를 이어서 센다
+        self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
+        self.assertEqual(self.suspend("user4")[0], "act")
+
+    def put_release(self, ref):
+        a = self.store.get_action(ref)
+        self.assertTrue(self.store.begin_release(ref, "팀원", "test"))
+        self.account.release(a["target_value"], a["rule_number"])
+        result = verify(self.account, a["target_value"], a["rule_number"], "absent")
+        self.assertEqual(self.store.finish_release(ref, result), "released")
+
+    def test_again_after_release(self):
+        self.suspend()
+        self.put_release("A-1")
+        released = datetime.fromisoformat(self.store.get_action("A-1")["released_at"])
+        self.assertEqual(self.suspend(at=released - timedelta(milliseconds=1)), ("record", "before_release"))
+        self.assertEqual(self.suspend(at=released), ("act", "rule"))
+        self.assertIn("해제 후 재발", self.last("notices")["body"])
+
+
+class AlreadyTest(ActBase):
+    """이미 조치한 대상. 조치를 확인한 시각과 경보가 난 시각을 견준다."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = datetime.now(KST)
+        self.a = self.put_action("active", "user1", "account", at=self.t)
+        self.account.on["user1"] = None
+
+    def again(self, seconds):
+        t = self.t + timedelta(seconds=seconds)
+        return self.judge("102050", "user1", t, t)
+
+    def test_alert_before_confirmation(self):
+        self.assertEqual((self.again(-1), self.again(0)), (("record", "already"),) * 2)
+        self.assertEqual(self.log, [])  # 읽을 필요가 없다
+
+    def test_still_after(self):
+        self.assertEqual(self.again(1), ("notify", "still_after"))
+        self.assertEqual(self.log, ["check"])
+
+    def test_released_outside(self):
+        self.account.on.clear()
+        self.assertEqual(self.again(0.001), ("notify", "released_outside"))
+        a = self.action()
+        self.assertEqual((a["state"], a["release_path"], a["released_by"]), ("released", "outside", None))
+        self.assertNotIn("block", self.log)  # 이 경보로는 다시 걸지 않는다
+        self.assertEqual(self.last("decisions")["action_id"], self.a)
+        self.assertEqual(self.again(60), ("act", "rule"))
+
+    def test_unreadable(self):
+        self.account.answers["check"] = [Result("unreadable", error="시간 초과")]
+        self.assertEqual(self.again(1), ("notify", "state_unreadable"))
+        self.assertEqual(self.action()["state"], "active")
+
+    def unknown(self, doing):
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET state = 'unknown', doing = ?", (doing,))
+
+    def test_unknown_block_is_there(self):
+        self.unknown("block")
+        self.assertEqual(self.again(-1), ("record", "already"))
+        self.assertEqual((self.action()["state"], self.log), ("active", ["check"]))
+
+    def test_unknown_block_is_not_there(self):
+        self.unknown("block")
+        self.account.on.clear()
+        self.assertEqual(self.again(1), ("act", "rule"))
+        self.assertEqual([a["state"] for a in self.rows("actions")], ["failed", "active"])
+
+    def test_unknown_release_is_done(self):
+        self.unknown("release")
+        self.account.on.clear()
+        self.assertEqual(self.again(-1), ("record", "before_release"))
+        self.assertEqual(self.action()["state"], "released")
+
+    def test_unknown_release_is_not_done(self):
+        self.unknown("release")
+        self.assertEqual(self.again(1), ("notify", "still_after"))
+        self.assertEqual((self.action()["state"], self.action()["doing"]), ("active", None))
+
+    def test_unknown_stays_when_unreadable(self):
+        self.unknown("block")
+        self.account.answers["check"] = [Result("unreadable")]
+        self.assertEqual(self.again(1), ("notify", "state_unreadable"))
+        self.assertEqual((self.action()["state"], len(self.rows("actions"))), ("unknown", 1))
+
+    def test_release_command_is_running(self):
+        self.store.begin_release("A-1", "팀원", "test")
+        self.assertEqual(self.again(1), ("record", "already"))
+        self.assertEqual(self.log, [])
+
+    def test_observe_mode_sends_nothing(self):
+        book = Playbook(self.store, replace(self.policy, mode="observe"))
+        event = self.add("102050", "user1", self.t + timedelta(seconds=1))
+        self.assertEqual(book.handle(event, self.t + timedelta(seconds=1)), ("record", "already"))
+        self.store.db.execute("UPDATE actions SET state = 'requested'")
+        self.store.db.commit()
+        book.recover()
+        self.assertEqual((self.action()["state"], self.log), ("unknown", []))
+
+
+class StoppedTest(ActBase):
+    """저장과 요청 사이마다 꺼졌다 켜진다. 요청은 한 번만 나가고, 경보는 빠지지 않는다."""
+
+    def crash(self, where, name):
+        """where의 name 함수가 불리는 순간에 꺼진다."""
+        self.add("102002", "user1", datetime.now(KST))
+        with mock.patch.object(where, name, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.book.step()
+        self.restart()
+
+    def test_before_decision_is_saved(self):
+        self.crash(self.store, "save_decision")
+        self.assertEqual(self.rows("actions"), [])
+        self.assertEqual(self.book.step(), {("act", "rule"): 1})
+        self.assertEqual((self.action()["state"], self.log.count("block")), ("active", 1))
+
+    def test_before_requested_is_saved(self):
+        self.crash(self.store, "change_state")
+        self.assertEqual(self.action()["state"], "planned")
+        self.assertEqual(self.book.step(), {})
+        self.assertEqual((self.action()["state"], self.action()["error"]), ("failed", "요청 전에 꺼짐"))
+        self.assertEqual((self.last("notices")["reason"], self.log), ("failed", ["lookup"]))
+
+    def test_before_request_is_sent(self):
+        self.crash(self.account, "block")
+        self.assertEqual(self.action()["state"], "requested")
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log.count("check")), ("unknown", 5))
+        self.assertNotIn("block", self.log)
+        self.assertEqual(self.suspend(), ("act", "rule"))  # 다음 경보에서 걸려 있지 않은 것을 확인하고 새로 한다
+        self.assertEqual([a["state"] for a in self.rows("actions")], ["failed", "active"])
+
+    def test_after_request_is_sent(self):
+        self.crash(self.account, "check")
+        self.assertEqual(self.action()["state"], "requested")
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log.count("block")), ("active", 1))
+        self.assertEqual(self.states(), ["planned", "requested", "active"])
+
+    def test_db_error_after_request(self):
+        """요청을 보낸 뒤 DB에 쓰지 못하면, DB가 돌아왔을 때 읽어서 확정한다."""
+        self.add("102002", "user1", datetime.now(KST))
+
+        def sent():
+            self.account.on["user1"] = None
+            self.store.db.execute("PRAGMA query_only = ON")
+            return Result("accepted")
+
+        self.account.answers["block"] = [sent]
+        with self.assertRaises(sqlite3.OperationalError):
+            self.book.step()
+        self.store.db.execute("PRAGMA query_only = OFF")
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log.count("block")), ("active", 1))
+
+    def test_bug_after_request_does_not_stop_the_engine(self):
+        for user in ("user1", "user2"):
+            self.add("102002", user, datetime.now(KST))
+        with mock.patch.object(self.book, "_settle", side_effect=[KeyError("버그"), True]):
+            with self.assertLogs("soar_engine.playbook", "ERROR"):
+                self.assertEqual(self.book.step(), {("notify", "error"): 1, ("act", "rule"): 1})
+        self.book.step()
+        self.assertEqual([a["state"] for a in self.rows("actions")], ["active", "active"])
+        self.assertEqual(self.log.count("block"), 2)
+
+    def test_release_command_stopped(self):
+        self.suspend()
+        self.store.begin_release("A-1", "팀원", "test")
+        self.log.clear()
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log), ("releasing", []))  # 1분까지는 명령이 하고 있다고 본다
+        for on, want in ((False, "released"), (True, "unknown")):
+            with self.subTest(on=on):
+                old = stamp(datetime.now(KST) - timedelta(seconds=61))
+                with self.store.db:
+                    self.store.db.execute("UPDATE actions SET state = 'releasing', releasing_at = ?", (old,))
+                self.account.on = {"user1": None} if on else {}
+                self.book.step()
+                self.assertEqual(self.action()["state"], want)
+        self.assertNotIn("release", self.log)
+
+
+class ReleaseTest(ActBase):
+    """noibatctl release가 부르는 함수."""
+
+    def setUp(self):
+        super().setUp()
+        self.judge("100150", IP, datetime.now(KST))
+
+    def test_get_action(self):
+        a = self.store.get_action("A-1")
+        self.assertEqual((a["target_type"], a["target_value"], a["rule_number"], a["state"]), ("ip", IP, 10, "active"))
+        self.assertEqual(self.store.get_action(" a-1 ")["action_id"], 1)
+        for ref in ("A-2", "1", "A-", "A-1; DROP", "", "A-99999999999999999999"):
+            with self.subTest(ref=ref):
+                self.assertIsNone(self.store.get_action(ref))
+                self.assertFalse(self.store.begin_release(ref, "팀원", "test"))
+
+    def test_released(self):
+        self.assertTrue(self.store.begin_release("A-1", "팀원", "test"))
+        self.assertFalse(self.store.begin_release("A-1", "다른 팀원", "test"))  # 둘이 동시에 풀어도 한 명만 한다
+        self.assertEqual(self.store.finish_release("A-1", Result("absent")), "released")
+        a = self.store.get_action("A-1")
+        self.assertEqual((a["release_path"], a["released_by"], a["release_reason"]), ("command", "팀원", "test"))
+        self.assertTrue(a["releasing_at"] <= a["released_at"])
+        self.assertIn("팀원", self.last("notices")["body"])
+        self.assertFalse(self.store.begin_release("A-1", "팀원", "test"))
+        for status in ("present", "refused"):  # 끝난 것은 바꾸지 않는다
+            self.assertEqual(self.store.finish_release("A-1", Result(status)), "released")
+        self.assertEqual(len(self.rows("notices")), 2)
+
+    def test_refused_goes_back(self):
+        self.store.begin_release("A-1", "팀원", "test")
+        self.assertEqual(self.store.finish_release("A-1", Result("refused", error="UnauthorizedOperation")), "active")
+        a = self.store.get_action("A-1")
+        self.assertEqual((a["released_by"], a["releasing_at"], a["release_from"]), (None, None, None))
+        self.assertIn("UnauthorizedOperation", self.last("notices")["body"])
+
+    def test_refused_goes_back_to_unknown(self):
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET state = 'unknown', doing = 'block'")
+        self.store.begin_release("A-1", "팀원", "test")
+        self.assertEqual(self.store.finish_release("A-1", Result("refused")), "unknown")
+        self.assertEqual(self.store.get_action("A-1")["doing"], "block")
+
+    def test_not_confirmed(self):
+        for status in ("mismatch", "present", "unreadable", "accepted"):
+            with self.subTest(status=status):
+                self.assertTrue(self.store.begin_release("A-1", "팀원", "test"))
+                self.assertEqual(self.store.finish_release("A-1", Result(status)), "unknown")
+                self.assertEqual(self.store.get_action("A-1")["doing"], "release")
+                self.assertIn("차단 해제를 하였으나 확인이 필요", self.last("notices")["body"])
+
+
+class VerifyTest(unittest.TestCase):
+    def read(self, *answers, want="present"):
+        module = mock.Mock()
+        module.check.side_effect = list(answers)
+        with mock.patch.object(blocker.time, "sleep") as sleep:
+            got = verify(module, "x", 10, want, attempts=len(answers))
+        module.check.assert_called_with("x", 10)
+        return got.status, module.check.call_count, sleep.call_count
+
+    def test_stops_when_confirmed(self):
+        p, a, u = Result("present"), Result("absent"), Result("unreadable")
+        self.assertEqual(self.read(p, a, a), ("present", 1, 0))
+        self.assertEqual(self.read(a, u, p, a), ("present", 3, 2))
+        self.assertEqual(self.read(p, p, a, want="absent"), ("absent", 3, 2))
+
+    def test_last_readable_answer(self):
+        p, a, u = Result("present"), Result("absent"), Result("unreadable")
+        self.assertEqual(self.read(u, a, u), ("absent", 3, 2))
+        self.assertEqual(self.read(u, u), ("unreadable", 2, 1))
+        self.assertEqual(self.read(Result("present", cleared=False), u)[0], "present")
+        self.assertEqual(self.read(p, u, want="absent")[0], "present")
+
+
+if __name__ == "__main__":
+    unittest.main()

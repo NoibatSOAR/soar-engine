@@ -3,16 +3,19 @@
 import http.client
 import http.server
 import json
+import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from soar_engine import msgacct
+from soar_engine import engine, msgacct
 from soar_engine.blocker import Result
 from soar_engine.msgacct import MessengerAccounts
+from tests.test_policy import EXAMPLE, RESPOND
 
 TOKEN = "test-token"
 
@@ -147,6 +150,41 @@ class MsgacctTest(unittest.TestCase):
                 self.assertEqual(self.api.lookup(name).status, "no_account")
                 self.assertEqual(self.api.check(name).status, "unreadable")
         self.assertEqual(self.server.seen, [])
+
+
+class ConnectTest(unittest.TestCase):
+    """대응 모드로 켤 때 설정이 모자라면 종료 코드 2로 끝난다."""
+
+    def check(self, token, *parts):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.toml"
+            text = EXAMPLE.read_text(encoding="utf-8")
+            for old, new in RESPOND.items():
+                text = text.replace(old, new)
+            path.write_text(text, encoding="utf-8")
+            with mock.patch.dict(os.environ, {engine.TOKEN_ENV: token}), self.assertLogs("soar_engine", "ERROR") as log:
+                self.assertEqual(engine.main(["--policy", str(path), "--check"]), 2)
+        for part in parts:
+            self.assertIn(part, "\n".join(log.output))
+        self.assertNotIn("secret", "\n".join(log.output))
+
+    def test_missing(self):
+        self.check("", "토큰이 비었거나", "IP 차단 모듈")
+        self.check("bad secret\n", "토큰이 비었거나")
+        self.check("secret", "server.pem")
+
+    def test_observe_needs_nothing(self):
+        with mock.patch.object(engine, "connect") as connect, self.assertLogs("soar_engine", "INFO"):
+            self.assertEqual(engine.main(["--policy", str(EXAMPLE), "--check"]), 0)
+        connect.assert_not_called()
+
+    def test_ip_module_is_given_acl_and_region(self):
+        rules = mock.Mock(acl_id="acl-0", region="ap-northeast-2")
+        nacl = mock.Mock()
+        with mock.patch.object(engine.importlib, "import_module", return_value=nacl):
+            self.assertEqual(engine.connect(rules, {"ip"}), {"ip": nacl.connect.return_value})
+        nacl.connect.assert_called_once_with("acl-0", "ap-northeast-2")
+
 
 
 if __name__ == "__main__":
