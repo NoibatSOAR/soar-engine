@@ -479,6 +479,26 @@ class AlreadyTest(ActBase):
         with mock.patch.object(self.book, "_look", raced):
             self.assertEqual(self.again(-1), ("record", "already"))
 
+    def test_released_while_reading(self):
+        """"걸려 있음"이라는 답이 늦게 와도, 그 사이에 풀린 조치를 "조치 뒤에도 계속됨"으로 알리지 않는다."""
+        def late(status):
+            def answer():
+                if self.action()["state"] == "active":
+                    self.store.begin_release("A-1", "팀원", "test")
+                    self.finish(Result("absent"))
+                return Result(status, cleared=True if status == "present" else None)
+            return answer
+
+        for status in ("present", "unreadable"):
+            with self.subTest(status=status):
+                self.setUp()
+                self.account.answers["check"] = [late(status)]
+                self.assertEqual(self.again(1), ("again", "state_changed"))
+                self.assertEqual((self.rows("decisions"), self.last("notices")["reason"]), ([], "released"))
+                self.setUp()
+                self.account.answers["check"] = [late(status)]
+                self.assertEqual(self.book.confirm(self.action()), "changed")
+
     def test_release_begins_after_judging(self):
         """화면 해제로 판단한 뒤 저장하기 전에 해제 명령이 시작되면 그 조치를 닫지 않는다."""
         real = self.book._write

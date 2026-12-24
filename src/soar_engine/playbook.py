@@ -363,6 +363,8 @@ class Playbook:
         if found.status == "absent":
             if not self._released_outside(a, found):
                 return "changed"
+        if self.store.get_action(f"A-{a['action_id']}")["revision"] != a["revision"] and found.status != "absent":
+            return "changed"
         if found.status == "present":
             self._effect_seen(a, found)
         return found.status
@@ -468,7 +470,7 @@ class Playbook:
                 "release_reason": "false_positive_screen" if screen else None,
             })  # fmt: skip
         action_id = self.store.save_decision(
-            self._decision(event, v, now), self._notice(event, v, now), action, close
+            self._decision(event, v, now), self._notice(event, v, now), action, close, None if close else v.closing
         )
         log.info("판단: 경보 %s, 룰 %s, %s (%s)", event["alert_id"], event["rule_id"], v.outcome, v.reason)
         return action_id

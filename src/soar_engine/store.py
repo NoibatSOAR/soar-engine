@@ -352,11 +352,17 @@ class Store:
 
     # ---- 판단과 조치
     def save_decision(
-        self, decision: dict, notice: dict | None = None, action: dict | None = None, close: tuple | None = None
+        self,
+        decision: dict,
+        notice: dict | None = None,
+        action: dict | None = None,
+        close: tuple | None = None,
+        same: dict | None = None,
     ) -> int | None:
         """판단 한 건을 저장한다. 같이 남아야 하는 알림, 조치 기록, 닫을 조치도 한 번에 저장한다.
 
-        close는 (읽어 둔 조치, 바꿀 칸들)이고 상태를 released로 바꾼다. 새 조치 번호를 돌려준다.
+        close는 (읽어 둔 조치, 바꿀 칸들)이고 상태를 released로 바꾼다. same은 판단의 근거로 읽은 조치다.
+        그 사이에 바뀌었으면 아무것도 저장하지 않고 StateChanged를 낸다. 새 조치 번호를 돌려준다.
         """
         with self.db:
             action_id = None
@@ -377,6 +383,9 @@ class Store:
                 "decisions",
                 decision | {"alert_ids": json.dumps(decision["alert_ids"]), "action_id": action_id},
             )
+            # 위에서 쓰기를 시작했으므로 저장이 끝날 때까지 바뀌지 않는다
+            if same and self.get_action(f"A-{same['action_id']}")["revision"] != same["revision"]:
+                raise StateChanged(same["action_id"])
             if notice:
                 self._insert("notices", notice | {"action_id": action_id})
         return action_id
