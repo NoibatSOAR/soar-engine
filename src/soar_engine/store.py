@@ -265,17 +265,18 @@ class Store:
             (run_id, target_type, target),
         )
 
-    def last_release(self, target_type: str, target: str, up_to_seq: int = 0) -> str | None:
-        """엔진의 조치를 마지막으로 푼 시각. up_to_seq를 주면 그때까지 저장한, 사람이 화면에서 푼 경보도 본다.
+    def last_release(self, target_type: str, target: str, now: str = "") -> str | None:
+        """엔진의 조치를 마지막으로 푼 시각. now를 주면 그때까지 받은, 사람이 화면에서 푼 경보도 본다.
 
         사람이 직접 정지했다가 푼 계정도, 풀기 전에 난 경보로 다시 정지하지 않으려는 것이다.
+        아직 판단하지 않은 것도 본다. 두 경보가 한꺼번에 들어오면 푼 경보를 뒤에 판단할 수 있다.
         """
         return self.db.execute(
             "SELECT max(at) FROM (SELECT released_at AS at FROM actions"
             " WHERE target_type = :type AND target_value = :target AND state = 'released'"
             f" UNION ALL SELECT {AT_SQL} FROM events"
-            " WHERE kind = 'screen_release' AND target_type = :type AND target_value = :target AND seq <= :seq)",
-            {"type": target_type, "target": target, "seq": up_to_seq},
+            " WHERE kind = 'screen_release' AND target_type = :type AND target_value = :target AND received_at <= :now)",
+            {"type": target_type, "target": target, "now": now},
         ).fetchone()[0]
 
     def count_ip(self, run_id: int | None) -> int:
@@ -364,9 +365,12 @@ class Store:
             )
         return self.get_action(f"A-{a['action_id']}")
 
-    def add_notice(self, notice: dict) -> None:
+    def add_notice(self, notice: dict, once: bool = False) -> None:
+        """알림 하나를 적는다. once면 이유와 글이 같은 것이 이미 있을 때는 적지 않는다."""
         with self.db:
-            self._insert("notices", notice)
+            same = "SELECT 1 FROM notices WHERE reason = :reason AND body = :body"
+            if not (once and self._row(same, notice)):
+                self._insert("notices", notice)
 
     # ---- 해제. noibatctl release가 get_action, begin_release, finish_release 순서로 부른다
     def get_action(self, ref: str) -> dict | None:

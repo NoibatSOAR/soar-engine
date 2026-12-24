@@ -262,7 +262,7 @@ class Playbook:
     def _handle(self, event: dict, now: datetime) -> tuple[str, str]:
         self.run = self.store.current_run()  # noibatctl이 새 실행을 시작했을 수 있다
         for _ in range(5):
-            v = judge(event, self.policy, self._facts(event), now)
+            v = judge(event, self.policy, self._facts(event, now), now)
             if v.outcome == "act":
                 return self._act(event, v, now)
             if v.outcome == "read":
@@ -413,7 +413,7 @@ class Playbook:
             text += " 해제 후 재발입니다."
         return action_notice(a, "active", "block", text)
 
-    def _facts(self, event: dict) -> Facts:
+    def _facts(self, event: dict, now: datetime) -> Facts:
         kind, target, at = event["target_type"], event["target_value"], time_of(event)
         start = _time(self.run["started_at"])
         if not target:
@@ -421,7 +421,7 @@ class Playbook:
         observe, run_id = self.policy.mode == "observe", self.run["run_id"]
         # 걸린 조치를 먼저 읽는다. 뒤에 읽으면 그 사이에 풀렸을 때 푼 시각을 모르는 채 앞선 경보로 다시 조치한다
         found = self.store.open_action(kind, target)
-        released = self.store.last_release(kind, target, event["seq"])
+        released = self.store.last_release(kind, target, stamp(now))
         requests = []
         if event["kind"] == "waf" and at:
             requests = self.store.requests_near(target, stamp(at), event["seq"], self.policy.repeat_count)
