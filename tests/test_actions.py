@@ -523,6 +523,24 @@ class AlreadyTest(ActBase):
         self.assertEqual(self.judge("102050", "user1", t + timedelta(seconds=4), now), ("record", "before_release"))
         self.assertEqual(self.judge("102050", "user1", t + timedelta(seconds=7), now), ("act", "rule"))
 
+    def test_release_is_judged_before_what_came_with_it(self):
+        """한꺼번에 받은 경보는 저장된 순서와 상관없이, 푼 뒤에 난 것이면 다시 정지한다."""
+        later = [("102050", 7), ("102002", 8)]
+        for found_first in (False, True):
+            for alerts in ([("102005", 5), *later], [*later, ("102005", 5)]):
+                with self.subTest(found_first=found_first, alerts=alerts):
+                    self.setUp()
+                    self.account.on.clear()
+                    if found_first:
+                        with mock.patch("soar_engine.playbook.stamp", return_value=stamp(self.t + timedelta(seconds=10))):
+                            self.book.confirm(self.action())
+                    for rule, s in alerts:
+                        self.add(rule, "user1", self.t + timedelta(seconds=s), actor="admin1")
+                    self.book.step()
+                    self.assertEqual([a["state"] for a in self.rows("actions")], ["released", "active"])
+                    a = self.rows("actions")[0]
+                    self.assertEqual((a["released_by"], a["released_at"]), ("admin1", stamp(self.t + timedelta(seconds=5))))
+
     def test_release_begins_while_confirming(self):
         def raced():
             self.store.begin_release("A-1", "팀원", "test")

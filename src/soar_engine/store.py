@@ -213,7 +213,16 @@ class Store:
         return self.db.execute("SELECT raw FROM events WHERE alert_id = ?", (alert_id,)).fetchone()[0]
 
     def next_event(self) -> dict | None:
-        """아직 판단하지 않은 경보 가운데 먼저 저장한 것."""
+        """아직 판단하지 않은 경보 가운데 먼저 저장한 것. 관리자 화면의 정지 해제는 다른 경보보다 먼저 준다.
+
+        푼 시각을 알아야 같이 받은 경보가 풀기 전의 것인지 뒤의 것인지 가를 수 있다.
+        """
+        event = self._row(
+            f"SELECT {EVENT} FROM events e WHERE kind = 'screen_release' AND NOT EXISTS"
+            " (SELECT 1 FROM decisions d WHERE d.alert_id = e.alert_id) ORDER BY seq LIMIT 1"
+        )
+        if event:
+            return event
         event = self._row(
             f"SELECT {EVENT} FROM events e WHERE seq > ? AND NOT EXISTS"
             " (SELECT 1 FROM decisions d WHERE d.alert_id = e.alert_id) ORDER BY seq LIMIT 1",
