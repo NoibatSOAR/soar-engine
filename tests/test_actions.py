@@ -303,6 +303,12 @@ class ActTest(ActBase):
         self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
         self.assertEqual(self.suspend("user4")[0], "act")
 
+    def test_observed_accounts_do_not_use_up_the_limit(self):
+        """같은 실행에서 관찰 모드로 적은 "했을 것"은 대응 모드로 바꾼 뒤의 상한에 세지 않는다."""
+        for user in ("user1", "user2", "user3"):
+            self.put_action("would_act", user, "account")
+        self.assertEqual(self.suspend("user4"), ("act", "rule"))
+
     def put_release(self, ref):
         a = self.store.get_action(ref)
         self.assertTrue(self.store.begin_release(ref, "팀원", "test"))
