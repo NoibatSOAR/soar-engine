@@ -197,9 +197,7 @@ class Ingestor:
             new = self.store.add_event(event)
         except ValueError as e:
             # BadAlert와 DB에 넣을 수 없는 글자. 파일 하나 때문에 뒤의 경보가 막히지 않게 치우고 계속한다
-            _move(path, self.error)
-            counts.bad += 1
-            log.warning("저장할 수 없는 파일을 error로 옮김: %s (%s)", path.name, str(e)[:200])
+            self._set_aside(path, f"저장할 수 없음: {str(e)[:200]}", counts)
             return
         if new:
             counts.saved += 1
@@ -212,9 +210,18 @@ class Ingestor:
             counts.duplicate += 1
             log.info("이미 있는 경보: %s", event["alert_id"])
         else:
-            _move(path, self.error)
-            counts.bad += 1
-            log.warning("같은 경보 id인데 내용이 달라 error로 옮김: %s", path.name)
+            self._set_aside(path, "같은 경보 id인데 내용이 다름", counts)
+
+    def _set_aside(self, path: Path, why: str, counts: Counts) -> None:
+        """DB에 없는 경보가 되므로 사람이 볼 수 있게 알림도 남긴다."""
+        _move(path, self.error)
+        counts.bad += 1
+        log.warning("파일을 error로 옮김: %s (%s)", path.name, why)
+        body = f"[알림] 저장하지 못한 경보 파일을 error 폴더로 옮김: {path.name[:80]} ({why})"
+        self.store.add_notice({
+            "created_at": _kst(datetime.now(KST)), "reason": "bad_file", "bundle": 1,
+            "body": "".join(c if c.isprintable() else "?" for c in body),
+        })  # fmt: skip
 
 
 def _move(path: Path, folder: Path) -> None:

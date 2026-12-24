@@ -210,6 +210,9 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.ingestor.poll(), Counts(bad=1))
         self.assertEqual(self.rows("raw"), [(first,)])
         self.assertEqual(self.files("error"), ["1.json"])
+        notice = self.store._rows("SELECT * FROM notices")
+        self.assertEqual([(n["reason"], n["target_value"]) for n in notice], [("bad_file", None)])
+        self.assertIn("1.json", notice[0]["body"])
 
     def test_broken_files_do_not_stop_the_rest(self):
         good = load("102002")
@@ -222,6 +225,8 @@ class IngestTest(unittest.TestCase):
         self.put(good, "z.json")
         self.assertEqual(self.ingestor.poll(), Counts(saved=1, bad=len(broken)))
         self.assertEqual(len(self.files("error")), len(broken))
+        bodies = [n["body"] for n in self.store._rows("SELECT body FROM notices")]
+        self.assertEqual((len(bodies), all(b.isprintable() for b in bodies)), (len(broken), True))
 
     def test_unsavable_file_does_not_stop_the_rest(self):
         self.put(load("102002"), "a.json")
