@@ -14,12 +14,13 @@ htmlcov/
 .venv/
 venv/
 
-# 실제 설정값과 비밀. 예시 파일(.env.example)만 올립니다
+# 실제 설정값과 비밀. 예시 파일(.env.example, policy.example.toml)만 올립니다
 .env
 .env.*
 !.env.example
 *.pem
 *.key
+policy.toml
 
 # 실행 중에 생기는 기록과 데이터
 *.log
