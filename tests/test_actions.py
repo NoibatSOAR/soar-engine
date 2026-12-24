@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest import mock
 
-from soar_engine import blocker
+from soar_engine import blocker, playbook
 from soar_engine.blocker import Result, verify
 from soar_engine.playbook import Playbook
 from soar_engine.store import KST, stamp
@@ -74,6 +74,11 @@ class ActBase(Base):
 
     def states(self, action_id=1):
         return [t["what"] for t in self.rows("timeline", where=f"action_id = {action_id}")]
+
+    def waited(self):
+        """요청한 지 오래 지난 것으로 한다."""
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET requested_at = ?", (stamp(datetime.now(KST) - playbook.APPLY_WAIT),))
 
     def suspend(self, user="user1", at=None):
         """지금 난 경보로 계정을 정지한다."""
@@ -199,15 +204,26 @@ class ActTest(ActBase):
         self.suspend()
         self.assertEqual(self.action()["state"], "unknown")
         self.account.on.clear()
+        self.waited()
         self.assertTrue(self.book.settle(self.action(), 1))
         a = self.action()
         self.assertEqual((a["state"], a["release_path"], self.last("notices")["reason"]),
                          ("released", "outside", "released_outside"))  # fmt: skip
         self.assertEqual(self.store.suspended_in(1, False), {"user1"})
 
+    def test_not_there_right_after_asking_is_not_the_end(self):
+        """응답을 못 받은 요청은 늦게 처리될 수 있다. 바로 실패로 닫으면 엔진이 건 정지가 기록 없이 남는다."""
+        self.account.answers["block"] = [Result("no_answer")]
+        self.suspend()
+        self.assertFalse(self.book.settle(self.action(), 1))
+        self.account.on["user1"] = None  # 서버가 뒤늦게 처리했다
+        self.assertTrue(self.book.settle(self.action(), 1))
+        self.assertEqual(self.action()["state"], "active")
+
     def test_no_answer_and_not_there_is_a_failure(self):
         self.account.answers["block"] = [Result("no_answer")]
         self.suspend()
+        self.waited()
         self.assertTrue(self.book.settle(self.action(), 1))
         self.assertEqual((self.action()["state"], self.action()["accepted_at"]), ("failed", None))
         self.assertEqual(self.store.suspended_in(1, False), set())
@@ -353,6 +369,7 @@ class AlreadyTest(ActBase):
     def unknown(self, doing):
         with self.store.db:
             self.store.db.execute("UPDATE actions SET state = 'unknown', doing = ?", (doing,))
+        self.waited()
 
     def test_unknown_block_is_there(self):
         self.unknown("block")
@@ -549,7 +566,9 @@ class StoppedTest(ActBase):
         self.book.step()
         self.assertEqual((self.action()["state"], self.log.count("check")), ("unknown", 5))
         self.assertNotIn("block", self.log)
-        self.assertEqual(self.suspend(), ("act", "rule"))  # 다음 경보에서 걸려 있지 않은 것을 확인하고 새로 한다
+        self.assertEqual(self.suspend(), ("notify", "state_unreadable"))  # 보냈는지 모르므로 30초는 기다린다
+        self.waited()
+        self.assertEqual(self.suspend(), ("act", "rule"))  # 그 뒤의 경보에서 걸려 있지 않은 것을 확인하고 새로 한다
         self.assertEqual([a["state"] for a in self.rows("actions")], ["failed", "active"])
 
     def test_after_request_is_sent(self):

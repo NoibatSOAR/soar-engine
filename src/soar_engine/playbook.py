@@ -24,6 +24,10 @@ log = logging.getLogger("soar_engine.playbook")
 
 RELEASE_WAIT = timedelta(seconds=60)  # 해제 명령이 보통 이 안에 끝난다. 넘으면 도중에 꺼진 것으로 본다
 
+# 요청한 지 얼마 안 됐으면 "안 걸려 있음"을 읽어도 끝난 것이 아니다. 메신저는 우리가 기다리기를 그만둔 요청을
+# DB 제한 시간(10초)까지 마저 처리하고, AWS는 바꾼 것이 조금 뒤에 보일 수 있다
+APPLY_WAIT = timedelta(seconds=30)
+
 REASONS = {
     "unknown_rule": "코드가 모르는 룰",
     "screen_release": "관리자 화면에서 정지 해제",
@@ -223,6 +227,10 @@ def _overdue(action: dict) -> bool:
     return datetime.now().astimezone() - _time(action["releasing_at"]) > RELEASE_WAIT
 
 
+def _just_asked(action: dict) -> bool:
+    return datetime.now().astimezone() - _time(action["requested_at"]) < APPLY_WAIT
+
+
 def label(event: dict) -> str:
     """알림에 쓰는 대상 이름. 경보에서 온 글자라 줄을 바꾸는 글자와 긴 이름을 그대로 넣지 않는다."""
     target = event["target_value"]
@@ -399,6 +407,8 @@ class Playbook:
         if state == "unknown" and doing == "release" and found.status == "absent":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
             return change(a, "released", note, released_at=stamp(found.seen_at))
+        if state == "unknown" and found.status == "absent" and _just_asked(a):
+            return False
         if state == "unknown" and found.status == "absent" and a["accepted_at"]:
             return self._released_outside(a, found)
         if state == "unknown" and found.status == "absent":
