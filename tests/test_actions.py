@@ -563,6 +563,12 @@ class AlreadyTest(ActBase):
                 self.assertEqual((a["released_by"], a["released_at"]), ("admin1", stamp(self.t + timedelta(seconds=5))))
                 self.assertEqual((b["state"], b["released_by"]), (state, None))
 
+    def test_release_before_the_action_is_another_one(self):
+        self.account.on.clear()
+        self.assertEqual(self.book.confirm(self.action()), "absent")
+        self.assertEqual(self.judge("102005", "user1", self.t - timedelta(minutes=2), actor="admin1")[0], "record")
+        self.assertEqual(self.action()["release_path"], "outside")
+
     def test_told_it_was_applied_after_all(self):
         """답을 못 받아 실패로 닫았어도, 화면에서 풀었다는 경보가 오면 정지했던 것으로 고치고 상한에 센다."""
         self.unknown("block")
@@ -582,9 +588,11 @@ class AlreadyTest(ActBase):
         self.account.answers["block"] = [Result("refused", error="429")]
         with self.store.db:
             self.store.db.execute("DELETE FROM actions")
+        before = datetime.now(KST)
         self.suspend()
-        now = datetime.now(KST)
-        self.assertEqual(self.judge("102005", "user1", now, actor="admin1"), ("record", "screen_release"))
+        with self.store.db:  # 요청하고 거절되기까지 사이에 푼 것으로 한다
+            self.store.db.execute("UPDATE actions SET requested_at = ?", (stamp(before - timedelta(seconds=1)),))
+        self.assertEqual(self.judge("102005", "user1", before, actor="admin1"), ("record", "screen_release"))
         self.assertEqual(self.action()["state"], "failed")
 
     def test_release_is_judged_before_what_came_with_it(self):
@@ -856,6 +864,22 @@ class ReleaseTest(ActBase):
         a = self.store.begin_release("A-2", "팀원", "test")
         self.store.finish_release(a, Result("no_answer"), Result("absent"))
         self.waited()
+        self.assertTrue(self.book.settle(self.action(), 1))
+        self.assertEqual(self.action()["state"], "released")
+
+    def test_long_after_the_block_was_asked(self):
+        self.account.answers["block"] = [Result("no_answer")]
+        self.suspend()
+        self.waited()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("no_answer"), Result("absent")), "released")
+
+    def test_release_right_after_a_confirmed_block(self):
+        """걸린 것을 확인한 정지는 늦게 걸릴 일이 없으므로, 해제한 뒤의 "없음"은 30초를 기다리지 않고 믿는다."""
+        self.suspend()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.store.finish_release(a, Result("no_answer"), Result("unreadable"))
+        self.account.on.clear()
         self.assertTrue(self.book.settle(self.action(), 1))
         self.assertEqual(self.action()["state"], "released")
 
