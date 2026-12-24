@@ -988,7 +988,7 @@ class ReleaseTest(ActBase):
         """1분 전에 정지한 계정을 풀었다는 답은 받았으나 확인하지 못했다. 답을 받은 시각을 돌려준다."""
         self.suspend()
         self.waited()
-        a, at = self.store.begin_release("A-2", "팀원", "test"), datetime.now(KST)
+        a, at = self.store.begin_release("A-2", "팀원", "test"), datetime.now(KST) - timedelta(milliseconds=500)
         self.assertEqual(self.store.finish_release(a, Result("accepted", at=at), Result(found)), "unknown")
         return at
 
@@ -1041,6 +1041,42 @@ class ReleaseTest(ActBase):
         self.waited()
         self.account.answers["check"] = [Result("present", at=early)]
         self.assertFalse(self.book.settle(self.action(), 1))
+
+    def test_released_when_it_was_accepted(self):
+        """푼 시각은 확인을 마친 때가 아니라 풀었다는 답을 받은 때다. 확인하는 사이에 난 경보를 버리지 않는다."""
+        a, at = self.store.begin_release("A-1", "팀원", "test"), datetime.now(KST) - timedelta(seconds=4)
+        found = Result("absent", seen_at=at + timedelta(seconds=3))
+        self.assertEqual(self.store.finish_release(a, Result("accepted", at=at), found), "released")
+        self.assertEqual(self.store.get_action("A-1")["released_at"], stamp(at))
+
+    def test_already_released_but_too_early_to_trust(self):
+        self.suspend()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("already_absent"), Result("unreadable")), "unknown")
+
+    def test_which_notice_a_late_answer_gets(self):
+        """결과 불명이던 해제를 나중에 확인했을 때, 이 명령이 푼 것과 엔진 밖에서 푼 것의 알림이 다르다."""
+        for sent, reason in (("no_answer", "released"), ("already_absent", "released_outside")):
+            with self.subTest(sent=sent):
+                self.setUp()
+                self.suspend()
+                a = self.store.begin_release("A-2", "팀원", "test")
+                self.store.finish_release(a, Result(sent), Result("unreadable"))
+                self.account.on.clear()
+                self.waited()
+                self.assertTrue(self.book.settle(self.action(), 1))
+                self.assertEqual(self.last("notices")["reason"], reason)
+
+    def test_unanswered_block_then_mismatch(self):
+        """정지도 해제도 확답을 못 받았어도, 해제까지 간 조치는 "정지 실패"로 닫지 않는다."""
+        self.account.answers["block"] = [Result("no_answer")]
+        self.suspend()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.store.finish_release(a, Result("mismatch"))
+        self.account.on.clear()
+        self.waited()
+        self.assertTrue(self.book.settle(self.action(), 1))
+        self.assertEqual((self.action()["state"], self.action()["release_path"]), ("released", "outside"))
 
     def test_accepted_release_proves_the_block(self):
         self.account.answers["block"] = [Result("no_answer")]
