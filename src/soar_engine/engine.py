@@ -40,16 +40,17 @@ class Stop:
 
 
 def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop) -> None:
+    # 하나씩 따로 한다. inbox를 읽지 못해도 이미 저장한 경보는 오래되기 전에 판단해야 한다
+    parts = [ingestor.poll, playbook.step] if playbook else [ingestor.poll]
     while not stop.requested:
         wait = INTERVAL_S
-        try:
-            ingestor.poll(lambda: stop.requested)
-            if playbook:
-                playbook.step(lambda: stop.requested)
-        except (sqlite3.Error, OSError) as e:
-            # 저장하지 못한 파일은 inbox에, 판단하지 못한 경보는 DB에 그대로 있으므로 기다렸다가 다시 한다
-            log.error("저장하지 못함. %.0f초 뒤 다시 함: %s: %s", RETRY_S, type(e).__name__, e)
-            wait = RETRY_S
+        for part in parts:
+            try:
+                part(lambda: stop.requested)
+            except (sqlite3.Error, OSError) as e:
+                # 저장하지 못한 파일은 inbox에, 판단하지 못한 경보는 DB에 그대로 있으므로 기다렸다가 다시 한다
+                log.error("저장하지 못함. %.0f초 뒤 다시 함: %s: %s", RETRY_S, type(e).__name__, e)
+                wait = RETRY_S
         stop.wait(wait)
 
 

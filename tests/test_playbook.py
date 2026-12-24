@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from soar_engine import playbook, policy
+from soar_engine import engine, playbook, policy
 from soar_engine.ingest import KINDS
 from soar_engine.playbook import Playbook
 from soar_engine.store import COLUMNS, KST, OPEN, Store, stamp
@@ -297,6 +297,17 @@ class KeepTest(Base):
         empty = Store(":memory:")
         self.addCleanup(empty.close)
         self.assertEqual(Playbook(empty, self.policy).run["name"], "첫 실행")
+
+
+class LoopTest(Base):
+    def test_judges_even_when_inbox_cannot_be_read(self):
+        self.add("102002", "user1", datetime.now(KST))
+        ingestor, stop = mock.Mock(), engine.Stop()
+        ingestor.poll.side_effect = OSError("inbox")
+        with mock.patch.object(stop, "wait", lambda seconds: (self.assertEqual(seconds, engine.RETRY_S), stop.request())):
+            with self.assertLogs("soar_engine", "ERROR"):
+                engine.run(ingestor, self.book, stop)
+        self.assertEqual(self.last("decisions")["outcome"], "would_act")
 
 
 class StateTest(Base):
