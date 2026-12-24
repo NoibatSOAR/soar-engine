@@ -77,6 +77,23 @@ class ReplayTest(CommandBase):
         _, third, _ = self.replay(source=self.out, out=self.dir / "out3.db")  # 판단이 든 DB에서도 경보만 가져온다
         self.assertEqual(second, third)
 
+    def test_release_saved_late_is_still_seen(self):
+        """엔진이 꺼져 있어 늦게 저장한 화면 해제도, 풀기 전에 난 경보를 거르는 데 쓴다."""
+        db = sqlite3.connect(self.source)
+        db.execute("DELETE FROM events WHERE rule_id != '102002'")
+        db.execute(
+            "INSERT INTO events (alert_id, rule_id, kind, target_type, target_value, occurred_at, alerted_at, received_at,"
+            " file_name, raw) VALUES ('2.1', '102005', 'screen_release', 'account', 'user1', ?, ?, ?, 'x', x'')",
+            [stamp(T0 + timedelta(seconds=s)) for s in (61, 62, 90)],
+        )
+        db.execute(
+            "UPDATE events SET alerted_at = ?, received_at = ? WHERE rule_id = '102002'",
+            [stamp(T0 + timedelta(seconds=s)) for s in (65, 91)],
+        )
+        db.commit()
+        db.close()
+        self.assertRegex(self.replay()[1], r"102002 +record +before_release +1")
+
     def test_first_alert_starts_the_run_even_when_log_time_is_ahead(self):
         db = sqlite3.connect(self.source)
         db.execute("UPDATE events SET occurred_at = ? WHERE rule_id = '102002'", (stamp(T0 + timedelta(seconds=62)),))

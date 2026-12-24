@@ -563,6 +563,15 @@ class AlreadyTest(ActBase):
                 self.assertEqual((a["released_by"], a["released_at"]), ("admin1", stamp(self.t + timedelta(seconds=5))))
                 self.assertEqual((b["state"], b["released_by"]), (state, None))
 
+    def test_release_without_its_own_time(self):
+        """푼 시각이 적히지 않은 화면 해제 경보로는 조치를 닫지도, 다른 경보를 거르지도 않는다."""
+        t = self.t + timedelta(seconds=5)
+        got = self.judge("102005", "user1", t, actor="admin1", occurred_at=None)
+        self.assertEqual((got, self.action()["state"]), (("notify", "no_time"), "active"))
+        self.assertIn("admin1", self.last("notices")["body"])
+        self.assertIsNone(self.store.last_release("account", "user1", stamp(t)))
+        self.assertEqual(self.again(3), ("notify", "still_after"))
+
     def test_release_before_the_action_is_another_one(self):
         self.account.on.clear()
         self.assertEqual(self.book.confirm(self.action()), "absent")

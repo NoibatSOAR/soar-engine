@@ -152,6 +152,8 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
     """사람이 관리자 화면에서 정지를 풀었다. 엔진이 정지한 계정이면 기록을 닫는다. 오래된 경보여도 한다."""
     action = facts.open
     who = f"푼 사람 {event['actor'] or '모름'}, 주소 {event['src_ip'] or '모름'}"
+    if not event["occurred_at"]:  # 경보가 난 시각은 푼 시각보다 늦을 수 있어, 그 사이에 새로 건 조치를 닫게 된다
+        return Verdict("notify", "no_time", who)
     if facts.closed_unseen:
         # 발견한 시각이 아니라 실제로 푼 시각으로 고친다. 그 사이에 난 경보는 풀고 나서 난 것이다.
         # 실패로 닫은 것이면 실제로는 정지했던 것이므로 상한에도 세게 된다

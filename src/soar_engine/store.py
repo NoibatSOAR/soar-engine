@@ -325,13 +325,15 @@ class Store:
         """엔진의 조치를 마지막으로 푼 시각. now를 주면 그때까지 받은, 사람이 화면에서 푼 경보도 본다.
 
         사람이 직접 정지했다가 푼 계정도, 풀기 전에 난 경보로 다시 정지하지 않으려는 것이다.
-        아직 판단하지 않은 것도 본다. 두 경보가 한꺼번에 들어오면 푼 경보를 뒤에 판단할 수 있다.
+        받은 때는 저장한 시각이 아니라 Wazuh가 경보를 낸 시각으로 본다. replay의 "지금"도 그 시각이다.
+        푼 시각이 적히지 않은 경보는 쓰지 않는다.
         """
         return self.db.execute(
             "SELECT max(at) FROM (SELECT released_at AS at FROM actions"
             " WHERE target_type = :type AND target_value = :target AND state = 'released'"
             f" UNION ALL SELECT {AT_SQL} FROM events"
-            " WHERE kind = 'screen_release' AND target_type = :type AND target_value = :target AND received_at <= :now)",
+            " WHERE kind = 'screen_release' AND target_type = :type AND target_value = :target"
+            " AND occurred_at IS NOT NULL AND coalesce(alerted_at, received_at) <= :now)",
             {"type": target_type, "target": target, "now": now},
         ).fetchone()[0]
 
