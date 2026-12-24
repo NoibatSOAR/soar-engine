@@ -271,7 +271,7 @@ class ActTest(ActBase):
 
     def test_setting_and_effect_have_their_own_times(self):
         """정지된 것을 먼저 보고 연결이 끊긴 것을 나중에 보면 두 시각을 따로 적는다."""
-        at = [datetime.now(KST) + timedelta(seconds=n) for n in range(2)]
+        at = [datetime.now(KST) + timedelta(seconds=n) for n in (10, 11)]
         self.account.answers["check"] = [Result("present", cleared=False, at=t) for t in at]
         self.suspend()
         a = self.action()

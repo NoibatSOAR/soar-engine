@@ -494,8 +494,8 @@ class Store:
             # 아니면 엔진 밖이다. 엔진 밖의 누구인지는 화면 해제 경보가 오면 고친다
             earlier = a["before"]["doing"] == "release"
             fields |= {k: a["before"][k] for k in WHO} if earlier else dict.fromkeys(WHO) | {"release_path": "outside"}
-        if sent.status == "already_absent" and not just_asked(a, sent.at):
-            result = replace(sent, status="absent")  # 풀려 있다는 확답이다. 뒤의 확인을 못 했어도 닫는다
+        if sent.status == "already_absent":
+            result = replace(sent, status="absent")  # 풀려 있다는 확답이다. 뒤의 확인을 못 했어도 쓴다
         if result.status == "absent" and sent.status != "accepted" and just_asked(a, result.at):
             result = Result("unreadable", error=TOO_EARLY)  # 여기서 닫으면 뒤늦게 걸린 것이 기록 없이 남는다
         if result.status == "absent":
