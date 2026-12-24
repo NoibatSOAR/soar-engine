@@ -78,7 +78,10 @@ class ActBase(Base):
     def waited(self):
         """요청한 지 오래 지난 것으로 한다."""
         with self.store.db:
-            self.store.db.execute("UPDATE actions SET requested_at = ?", (stamp(datetime.now(KST) - store.APPLY_WAIT),))
+            old = stamp(datetime.now(KST) - store.APPLY_WAIT)
+            self.store.db.execute(
+                "UPDATE actions SET requested_at = ?, releasing_at = iif(doing = 'release', ?, releasing_at)", (old, old)
+            )
 
     def suspend(self, user="user1", at=None):
         """지금 난 경보로 계정을 정지한다."""
@@ -321,6 +324,7 @@ class ActTest(ActBase):
         self.suspend()
         self.store.begin_release("A-1", "팀원", "test")
         self.finish(Result("unreadable"))
+        self.waited()
         self.assertTrue(self.book.settle(self.action(), 1))
         a = self.action()
         self.assertEqual((a["state"], a["effect_at"]), ("active", a["confirmed_at"]))
@@ -725,6 +729,7 @@ class StoppedTest(ActBase):
         self.log.clear()
         self.book.step()
         self.assertEqual((self.action()["state"], self.log), ("releasing", []))  # 1분까지는 명령이 하고 있다고 본다
+        self.waited()
         for on, want in ((False, "released"), (True, "unknown")):
             with self.subTest(on=on):
                 old = stamp(datetime.now(KST) - timedelta(seconds=61))
@@ -742,6 +747,7 @@ class ReleaseTest(ActBase):
     def setUp(self):
         super().setUp()
         self.judge("100150", IP, datetime.now(KST))
+        self.waited()
 
     def test_get_action(self):
         a = self.store.get_action("A-1")
@@ -864,6 +870,7 @@ class ReleaseTest(ActBase):
             self.assertEqual(self.store.finish_release(a, Result(sent), Result("absent")), "unknown")
             self.assertFalse(self.book.settle(self.action(), 1))
         self.account.on["user1"] = None  # 정지가 뒤늦게 처리됐다
+        self.waited()
         self.assertTrue(self.book.settle(self.action(), 1))
         self.assertEqual(self.action()["state"], "active")
 
@@ -883,14 +890,63 @@ class ReleaseTest(ActBase):
         a = self.store.begin_release("A-2", "팀원", "test")
         self.assertEqual(self.store.finish_release(a, Result("no_answer"), Result("absent")), "released")
 
-    def test_release_right_after_a_confirmed_block(self):
-        """걸린 것을 확인한 정지는 늦게 걸릴 일이 없으므로, 해제한 뒤의 "없음"은 30초를 기다리지 않고 믿는다."""
+    def test_absent_after_an_unanswered_release_is_not_trusted_at_once(self):
+        """AWS는 걸린 것을 한 번 본 뒤에도 "없음"을 줄 수 있다. 풀었다는 답이 없으면 정지를 요청한 지 30초까지 기다린다."""
+        for sent in ("no_answer", "already_absent"):
+            with self.subTest(sent=sent):
+                self.setUp()
+                self.suspend()
+                a = self.store.begin_release("A-2", "팀원", "test")
+                self.assertEqual(self.store.finish_release(a, Result(sent), Result("absent")), "unknown")
+                self.account.on.clear()
+                self.assertFalse(self.book.settle(self.action(), 1))
+                self.waited()
+                self.assertTrue(self.book.settle(self.action(), 1))
+                a = self.action()
+                want = ("released", "command", "팀원") if sent == "no_answer" else ("released", "outside", None)
+                self.assertEqual((a["state"], a["release_path"], a["released_by"]), want)
+
+    def test_seen_before_the_wait_was_over(self):
         self.suspend()
         a = self.store.begin_release("A-2", "팀원", "test")
-        self.store.finish_release(a, Result("no_answer"), Result("unreadable"))
+        seen = datetime.fromisoformat(a["requested_at"]) + store.APPLY_WAIT
+        for ms, want in ((-1, "unknown"), (0, "released")):
+            found = Result("absent", seen_at=seen + timedelta(milliseconds=ms))
+            self.assertEqual(self.store.finish_release(a, Result("no_answer"), found), want)
+            a = self.store.begin_release("A-2", "팀원", "test")
+
+    def test_release_may_still_arrive(self):
+        """답을 못 받은 해제는 늦게 처리될 수 있다. 아직 걸려 있어도 바로 해제 실패로 닫지 않는다."""
+        self.suspend()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("no_answer"), Result("present")), "unknown")
+        self.assertFalse(self.book.settle(self.action(), 1))
+        self.waited()
+        self.assertTrue(self.book.settle(self.action(), 1))
+        self.assertEqual((self.action()["state"], self.last("notices")["reason"]), ("active", "release_failed"))
+
+    def test_command_died_but_a_person_had_released_it(self):
+        """명령이 답을 적지 못하고 꺼졌으면, 화면에서 풀었다는 경보로 푼 사람을 고친다."""
+        self.suspend()
+        self.waited()
+        released = datetime.now(KST)
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("no_answer"), Result("absent")), "released")
+        self.assertEqual(self.judge("102005", "user1", released, actor="admin1"), ("notify", "screen_release"))
+        self.assertEqual((self.action()["release_path"], self.action()["released_by"]), ("screen", "admin1"))
+
+    def test_accepted_release_is_ours(self):
+        self.suspend()
+        self.waited()
+        before = datetime.now(KST)
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("accepted"), Result("unreadable")), "unknown")
+        with self.store.db:  # 풀었다는 답을 받았으므로 30초를 기다리지 않는다
+            self.store.db.execute("UPDATE actions SET requested_at = ?", (stamp(before - timedelta(seconds=1)),))
         self.account.on.clear()
         self.assertTrue(self.book.settle(self.action(), 1))
-        self.assertEqual(self.action()["state"], "released")
+        self.assertEqual(self.judge("102005", "user1", before, actor="admin1"), ("record", "screen_release"))
+        self.assertEqual((self.action()["release_path"], self.action()["released_by"]), ("command", "팀원"))
 
     def test_accepted_release_proves_the_block(self):
         self.account.answers["block"] = [Result("no_answer")]

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from soar_engine.blocker import BlockModule, Result, call, verify
 from soar_engine.msgacct import NAME
 from soar_engine.policy import NO_ACCOUNT_RULE, Policy
-from soar_engine.store import NOT_RELEASED, TOO_EARLY, StateChanged, Store, action_notice, just_asked, stamp, unsure_notice, was_applied
+from soar_engine.store import NOT_RELEASED, TOO_EARLY, StateChanged, Store, action_notice, just_asked, stamp, unsure_notice
 
 log = logging.getLogger("soar_engine.playbook")
 
@@ -398,6 +398,10 @@ class Playbook:
             effect = {"effect_at": stamp()} if found.cleared else {}  # 연결은 정지한 뒤에 끊기므로 더 늦을 수 있다
             note = self._active_notice(a, found)
             return change(a, "active", note, confirmed_at=stamp(found.seen_at), error=None, **effect)
+        if state == "unknown" and found.status == "absent" and just_asked(a, found.seen_at) and not a["release_accepted_at"]:
+            return False
+        if state == "unknown" and doing == "release" and found.status == "present" and just_asked(a, column="releasing_at"):
+            return False  # 답을 못 받은 해제가 늦게 처리될 수 있다
         if state == "unknown" and doing == "release" and found.status == "present":
             note = action_notice(a, "release_failed", "release", "[해제 실패] {} 하였으나 아직 걸려 있습니다.")
             at = stamp()  # 정지를 확인하지 못한 채 해제를 요청했으면 걸린 것을 지금 처음 확인한 것이다
@@ -405,13 +409,11 @@ class Playbook:
             if found.cleared:
                 seen["effect_at"] = a["effect_at"] or at
             return change(a, "active", note, **NOT_RELEASED, **seen)
-        if state == "unknown" and found.status == "absent" and just_asked(a) and not (doing == "release" and was_applied(a)):
-            return False
-        if state == "unknown" and doing == "release" and found.status == "absent":
+        if state == "unknown" and doing == "release" and found.status == "absent" and a["release_path"] != "outside":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
             return change(a, "released", note, released_at=stamp(found.seen_at))
 
-        if state == "unknown" and found.status == "absent" and a["accepted_at"]:
+        if state == "unknown" and found.status == "absent" and (doing == "release" or a["accepted_at"]):
             return self._released_outside(a, found)
         if state == "unknown" and found.status == "absent":
             note = action_notice(a, "failed", "block", "[실패] {} 하였으나 걸려 있지 않습니다.")

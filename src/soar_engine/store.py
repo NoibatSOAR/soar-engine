@@ -36,7 +36,8 @@ MOVES = {
 }
 
 # 해제하지 않은 것으로 되돌릴 때 비우는 칸. 해제가 거절되면 시도하기 전의 값으로 되돌린다
-NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", "release_path", "released_by", "release_reason"))
+WHO = ("release_path", "released_by", "release_reason")
+NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", "release_accepted_at", *WHO))
 
 # 경보가 난 시각. playbook.time_of와 같은 뜻이다
 AT_SQL = "min(coalesce(occurred_at, alerted_at), coalesce(alerted_at, occurred_at))"
@@ -100,6 +101,7 @@ CREATE TABLE IF NOT EXISTS actions (
     release_path   TEXT,                              -- command, screen, outside
     released_by    TEXT,
     release_reason TEXT,
+    release_accepted_at TEXT,                         -- 모듈이 풀었다고 답한 시각. NULL이면 다른 사람이 풀었을 수 있다
     error          TEXT
 )
 """,
@@ -179,13 +181,9 @@ def stamp(t: datetime | None = None) -> str:
     return (t or datetime.now(KST)).astimezone(KST).isoformat(timespec="milliseconds")
 
 
-def just_asked(action: dict) -> bool:
-    return datetime.now(KST) - datetime.fromisoformat(action["requested_at"]) < APPLY_WAIT
-
-
-def was_applied(action: dict) -> bool:
-    """걸어 달라는 요청이 처리된 것을 아는지. 모르면 그 요청이 늦게 처리될 수 있다."""
-    return bool(action["accepted_at"] or action["confirmed_at"])
+def just_asked(action: dict, seen_at: datetime | None = None, column: str = "requested_at") -> bool:
+    """실제 상태를 읽은 때(주지 않으면 지금)가 요청한 지 얼마 안 된 때인지. column은 어느 요청인지다."""
+    return (seen_at or datetime.now(KST)) - datetime.fromisoformat(action[column]) < APPLY_WAIT
 
 
 class Store:
@@ -311,11 +309,12 @@ class Store:
     def closed_unseen(self, target_type: str, target: str, at: str) -> dict | None:
         """at에 화면에서 푼 것이 맞는데 그것을 모르는 채 닫은 조치.
 
-        풀려 있는 것만 발견해 닫았거나, 답을 못 받고 다시 읽었을 때 이미 풀려 있어 실패로 닫은 것이다.
+        풀었다는 모듈의 답 없이 풀려 있는 것만 보고 닫았거나, 정지의 답을 못 받고 다시 읽었을 때
+        이미 풀려 있어 실패로 닫은 것이다.
         """
         return self._row(
             "SELECT * FROM actions a WHERE target_type = :type AND target_value = :target AND requested_at < :at"
-            " AND (state = 'released' AND release_path = 'outside' AND released_at >= :at"
+            " AND (state = 'released' AND release_path != 'screen' AND release_accepted_at IS NULL AND released_at >= :at"
             " OR state = 'failed' AND doing = 'block' AND :at <="
             " (SELECT max(t.at) FROM timeline t WHERE t.action_id = a.action_id AND t.what = 'failed'))"
             " ORDER BY action_id DESC LIMIT 1",
@@ -480,22 +479,26 @@ class Store:
         """
         if a["state"] != "releasing":
             raise ValueError("begin_release가 돌려준 조치가 아님")
-        result = found or sent
-        if result.status == "absent" and sent.status != "accepted" and not was_applied(a) and just_asked(a):
+        result, fields = found or sent, {}
+        if sent.status == "accepted":
+            fields["release_accepted_at"] = stamp()
+        elif sent.status in ("already_absent", "mismatch"):
+            # 이 요청으로 바뀐 것이 없으니 푼 사람이 따로 있다. 앞선 해제가 답을 못 받은 것이면 그 사람이고,
+            # 아니면 엔진 밖이다. 엔진 밖의 누구인지는 화면 해제 경보가 오면 고친다
+            earlier = a["before"]["doing"] == "release"
+            fields |= {k: a["before"][k] for k in WHO} if earlier else dict.fromkeys(WHO) | {"release_path": "outside"}
+        accepted = fields.get("release_accepted_at") or a["release_accepted_at"]
+        if result.status == "absent" and not accepted and just_asked(a, result.seen_at):
             result = Result("unreadable", error=TOO_EARLY)  # 여기서 닫으면 뒤늦게 걸린 것이 기록 없이 남는다
-        if result.status == "absent" and sent.status == "already_absent" and a["before"]["doing"] != "release":
-            # 요청하기 전에 이미 풀려 있었으므로 푼 사람이 따로 있다. 누구인지는 화면 해제 경보가 오면 고친다
-            to = "released"
-            fields = {"released_at": stamp(result.seen_at), "release_path": "outside"}
-            fields |= {"released_by": None, "release_reason": None}
-            text = f"[풀려 있음] {a['released_by']}이(가) 풀기 전에 이미 엔진 밖에서 {{}} 푼 것으로 보입니다."
-            note = action_notice(a, "released_outside", "block", text)
-        elif result.status == "absent":
-            to, fields = "released", {"released_at": stamp(result.seen_at)}
-            by = a["before"] if sent.status == "already_absent" else a  # 답을 못 받은 앞선 해제가 실제로는 됐던 것이다
-            fields |= {k: by[k] for k in ("release_path", "released_by", "release_reason")}
-            who = f"푼 사람 {by['released_by']}, 이유 {by['release_reason']}"
-            note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
+        if result.status == "absent":
+            to, by = "released", a | fields
+            fields["released_at"] = stamp(result.seen_at)
+            if by["release_path"] == "outside":
+                text = f"[풀려 있음] {a['released_by']}이(가) 풀기 전에 이미 엔진 밖에서 {{}} 푼 것으로 보입니다."
+                note = action_notice(a, "released_outside", "block", text)
+            else:
+                who = f"푼 사람 {by['released_by']}, 이유 {by['release_reason']}"
+                note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
         elif result.status == "refused":
             # 앞선 해제도 결과를 모르면 그 해제를 한 사람과 이유가 남아 있어야 한다
             to, fields = a["release_from"], {k: a["before"][k] for k in NOT_RELEASED}
@@ -503,7 +506,8 @@ class Store:
             note = action_notice(a, "release_failed", "release", f"[해제 실패] {{}} 하지 못했습니다. {why}")
             fields["error"] = a["before"]["error"]  # 이번에 거절된 이유는 timeline과 알림에 남는다
         else:
-            to, fields = "unknown", {"doing": "release"}
+            to = "unknown"
+            fields["doing"] = "release"
             note = unsure_notice(a, "release", result.error)
         self.change_state(a, to, note, detail=result.error, **{"error": result.error} | fields)
         return self.get_action(f"A-{a['action_id']}")["state"]

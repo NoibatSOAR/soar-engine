@@ -177,7 +177,7 @@ def _read_back(book: Playbook, a: dict) -> str:
     changed = book.settle(a, 1) and book.store.get_action(f"A-{a['action_id']}")["state"] != "unknown"
     if changed:
         return f"방금 확인함({before}이었음)"
-    if just_asked(a):
+    if just_asked(a) or a["doing"] == "release" and just_asked(a, column="releasing_at"):
         return WAIT
     return "확인하지 못함"
 
