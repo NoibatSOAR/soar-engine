@@ -25,6 +25,7 @@ MOVES = {
     "active": {"releasing", "released"},
     "unknown": {"active", "failed", "releasing", "released"},
     "releasing": {"active", "unknown", "released"},
+    "released": {"released"},  # 풀린 것을 먼저 발견하고, 누가 언제 풀었는지는 뒤에 온 화면 해제 경보로 안다
 }
 
 # 해제하지 않은 것으로 되돌릴 때 비우는 칸. 해제가 거절되면 시도하기 전의 값으로 되돌린다
@@ -264,6 +265,15 @@ class Store:
             "SELECT * FROM actions WHERE run_id = ? AND target_type = ? AND target_value = ? AND state = 'would_act'",
             (run_id, target_type, target),
         )
+
+    def found_released(self, target_type: str, target: str) -> dict | None:
+        """이 대상의 마지막 조치가, 풀려 있는 것만 발견하고 누가 풀었는지 모르는 것이면 그 조치."""
+        a = self._row(
+            "SELECT * FROM actions WHERE target_type = ? AND target_value = ? AND state != 'would_act'"
+            " ORDER BY action_id DESC LIMIT 1",
+            (target_type, target),
+        )
+        return a if a and a["state"] == "released" and a["release_path"] == "outside" else None
 
     def last_release(self, target_type: str, target: str, now: str = "") -> str | None:
         """엔진의 조치를 마지막으로 푼 시각. now를 주면 그때까지 받은, 사람이 화면에서 푼 경보도 본다.

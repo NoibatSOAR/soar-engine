@@ -467,6 +467,25 @@ class AlreadyTest(ActBase):
         a = self.action()
         self.assertEqual((a["release_path"], a["released_by"], a["error"]), ("screen", "admin1", None))
 
+    def test_found_released_then_told_who(self):
+        """풀린 것을 status가 먼저 발견해도, 실제로 푼 뒤에 난 경보를 버리지 않는다."""
+        t = self.t
+        self.account.on.clear()
+        with mock.patch("soar_engine.playbook.stamp", return_value=stamp(t + timedelta(seconds=10))):
+            self.assertEqual(self.book.confirm(self.action()), "absent")
+        self.assertEqual(self.judge("102005", "user1", t + timedelta(seconds=11), actor="admin1")[0], "record")  # 뒤의 일
+        self.store.db.execute("DELETE FROM decisions")
+        self.store.db.execute("DELETE FROM events WHERE kind = 'screen_release'")
+        self.store.db.commit()
+        now = t + timedelta(seconds=12)
+        got = self.judge("102005", "user1", t + timedelta(seconds=5), now, actor="admin1")
+        self.assertEqual(got, ("notify", "screen_release"))
+        a = self.action()
+        self.assertEqual((a["state"], a["release_path"], a["released_by"], a["released_at"]),
+                         ("released", "screen", "admin1", stamp(t + timedelta(seconds=5))))  # fmt: skip
+        self.assertEqual(self.judge("102050", "user1", t + timedelta(seconds=4), now), ("record", "before_release"))
+        self.assertEqual(self.judge("102050", "user1", t + timedelta(seconds=7), now), ("act", "rule"))
+
     def test_release_begins_while_confirming(self):
         def raced():
             self.store.begin_release("A-1", "팀원", "test")

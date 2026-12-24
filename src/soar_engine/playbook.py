@@ -60,6 +60,7 @@ class Facts:
     released_at: datetime | None = None  # 이 대상을 마지막으로 푼 시각
     requests: list[tuple[str, str, str]] = field(default_factory=list)  # 이 주소의 가까운 웹 공격 요청. requests_near의 답
     open: dict | None = None  # 이 대상에 걸려 있는 조치
+    found_released: dict | None = None  # 풀려 있는 것만 발견하고 누가 풀었는지 모르는 마지막 조치
     would: dict | None = None  # 관찰 모드에서 이 실행에 "했을 것"으로 적은 조치
     blocked_ips: int = 0
     suspended: frozenset[str] = frozenset()  # 이 실행에서 정지한 계정들
@@ -148,6 +149,10 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
     """사람이 관리자 화면에서 정지를 풀었다. 엔진이 정지한 계정이면 기록을 닫는다. 오래된 경보여도 한다."""
     action = facts.open
     who = f"푼 사람 {event['actor'] or '모름'}, 주소 {event['src_ip'] or '모름'}"
+    found = facts.found_released
+    if not action and found and at and _time(found["requested_at"]) < at <= _time(found["released_at"]):
+        # 발견한 시각이 아니라 실제로 푼 시각으로 고친다. 그 사이에 난 경보는 풀고 나서 난 것이다
+        return Verdict("notify", "screen_release", who, closes="screen", closing=found)
     if not action:
         return Verdict("record", "screen_release", f"걸려 있는 엔진의 조치가 없음. {who}")
     if at is None or action["state"] not in ("active", "unknown", "releasing") or at <= _time(action["requested_at"]):
@@ -430,6 +435,7 @@ class Playbook:
             released_at=_time(released) if released else None,
             requests=requests,
             open=found,
+            found_released=self.store.found_released(kind, target) if event["kind"] == "screen_release" else None,
             would=self.store.would_action(run_id, kind, target) if observe else None,
             blocked_ips=self.store.count_ip(run_id if observe else None),
             suspended=frozenset(self.store.suspended_in(run_id, count_would=observe)),
