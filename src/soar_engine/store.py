@@ -345,26 +345,28 @@ class Store:
         m = re.fullmatch(r"A-([0-9]{1,9})", ref.strip(), re.I)
         return self._row("SELECT * FROM actions WHERE action_id = ?", (int(m[1]),)) if m else None
 
-    def begin_release(self, ref: str, by: str, reason: str) -> bool:
-        """해제를 요청하기 직전에 적는다. 걸려 있는 조치(active, unknown)가 아니면 바꾸지 않고 False."""
+    def begin_release(self, ref: str, by: str, reason: str) -> dict | None:
+        """해제를 요청하기 직전에 적고 그 조치를 돌려준다. 걸려 있는 조치(active, unknown)가 아니면 바꾸지 않고 None."""
         if not by.strip() or not reason.strip():
             raise ValueError("푼 사람과 이유가 있어야 함")
         a = self.get_action(ref)
         if not a or a["state"] not in ("active", "unknown"):
-            return False
-        return self.change_state(
-            a, "releasing", releasing_at=stamp(), release_from=a["state"],
-            release_path="command", released_by=by, release_reason=reason,
-        )  # fmt: skip
+            return None
+        fields = {
+            "releasing_at": stamp(), "release_from": a["state"],
+            "release_path": "command", "released_by": by, "release_reason": reason,
+        }  # fmt: skip
+        return a | fields | {"state": "releasing"} if self.change_state(a, "releasing", **fields) else None
 
-    def finish_release(self, ref: str, result: Result) -> str:
-        """해제의 결과를 적고 알림을 남긴다. 바뀐 상태를 돌려준다.
+    def finish_release(self, a: dict, result: Result) -> str:
+        """begin_release가 돌려준 조치에 해제의 결과를 적고 알림을 남긴다. 바뀐 상태를 돌려준다.
+
+        1분 넘게 걸려 엔진이 먼저 확정했으면 아무것도 바꾸지 않는다. 그 뒤에 다른 사람이 시작한 해제도 건드리지 않는다.
 
         result는 verify(…, "absent")의 답이다. 모듈의 release가 refused나 mismatch면 verify 없이 그 답을 넘긴다.
         """
-        a = self.get_action(ref)
         if a["state"] != "releasing":
-            return a["state"]  # 1분 넘게 걸려 엔진이 먼저 확정했다
+            raise ValueError("begin_release가 돌려준 조치가 아님")
         if result.status == "absent":
             to, fields = "released", {"released_at": stamp()}
             who = f"푼 사람 {a['released_by']}, 이유 {a['release_reason']}"
@@ -379,7 +381,7 @@ class Store:
             to, fields = "unknown", {"doing": "release"}
             note = unsure_notice(a, "release", result.error)
         self.change_state(a, to, note, error=result.error, **fields)
-        return self.get_action(ref)["state"]
+        return self.get_action(f"A-{a['action_id']}")["state"]
 
     def _move(self, a: dict, to: str, at: str, **fields: object) -> bool:
         action_id, state = a["action_id"], a["state"]

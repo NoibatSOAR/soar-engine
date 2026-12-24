@@ -68,6 +68,9 @@ class ActBase(Base):
     def action(self):
         return self.last("actions")
 
+    def finish(self, result):
+        return self.store.finish_release(self.store.get_action("A-1"), result)
+
     def states(self, action_id=1):
         return [t["what"] for t in self.rows("timeline", where=f"action_id = {action_id}")]
 
@@ -211,7 +214,7 @@ class ActTest(ActBase):
         self.assertTrue(self.store.begin_release(ref, "팀원", "test"))
         self.account.release(a["target_value"], a["rule_number"])
         result = verify(self.account, a["target_value"], a["rule_number"], "absent")
-        self.assertEqual(self.store.finish_release(ref, result), "released")
+        self.assertEqual(self.store.finish_release(self.store.get_action(ref), result), "released")
 
     def test_again_after_release(self):
         self.suspend()
@@ -226,7 +229,7 @@ class ActTest(ActBase):
         self.account.answers["check"] = [Result("unreadable")] * 5
         self.suspend()
         self.store.begin_release("A-1", "팀원", "test")
-        self.store.finish_release("A-1", Result("unreadable"))
+        self.finish(Result("unreadable"))
         self.assertTrue(self.book.settle(self.action(), 1))
         a = self.action()
         self.assertEqual((a["state"], a["effect_at"]), ("active", a["confirmed_at"]))
@@ -315,7 +318,7 @@ class AlreadyTest(ActBase):
                     if not once:
                         once.append(1)
                         self.assertTrue(self.store.begin_release("A-1", "팀원", "test"))
-                        self.store.finish_release("A-1", Result("absent"))
+                        self.finish(Result("absent"))
                     return real(*args, **kwargs)
 
                 with mock.patch.object(self.store, name, raced):
@@ -335,14 +338,14 @@ class AlreadyTest(ActBase):
         with mock.patch.object(self.book, "_look", raced):
             self.assertEqual(self.again(1), ("record", "already"))
         self.assertEqual((self.action()["state"], self.log), ("releasing", []))
-        self.assertEqual(self.store.finish_release("A-1", Result("absent")), "released")
+        self.assertEqual(self.finish(Result("absent")), "released")
 
     def test_old_record_cannot_settle_a_newer_try(self):
         """결과 불명을 읽어 둔 사이에 해제를 시도해 다시 결과 불명이 되면, 읽어 둔 기록으로 확정하지 않는다."""
         self.unknown("block")
         old = self.action()
         self.store.begin_release("A-1", "팀원", "test")
-        self.store.finish_release("A-1", Result("unreadable"))
+        self.finish(Result("unreadable"))
         self.account.on.clear()
         self.assertFalse(self.book.settle(old, 1))
         self.assertEqual(self.action()["state"], "unknown")
@@ -482,19 +485,30 @@ class ReleaseTest(ActBase):
     def test_released(self):
         self.assertTrue(self.store.begin_release("A-1", "팀원", "test"))
         self.assertFalse(self.store.begin_release("A-1", "다른 팀원", "test"))  # 둘이 동시에 풀어도 한 명만 한다
-        self.assertEqual(self.store.finish_release("A-1", Result("absent")), "released")
+        self.assertEqual(self.finish(Result("absent")), "released")
         a = self.store.get_action("A-1")
         self.assertEqual((a["release_path"], a["released_by"], a["release_reason"]), ("command", "팀원", "test"))
         self.assertTrue(a["releasing_at"] <= a["released_at"])
         self.assertIn("팀원", self.last("notices")["body"])
         self.assertFalse(self.store.begin_release("A-1", "팀원", "test"))
-        for status in ("present", "refused"):  # 끝난 것은 바꾸지 않는다
-            self.assertEqual(self.store.finish_release("A-1", Result(status)), "released")
         self.assertEqual(len(self.rows("notices")), 2)
+
+    def test_late_answer_does_not_touch_a_newer_try(self):
+        """엔진이 먼저 확정한 뒤에 온 답은 버린다. 그사이에 다른 사람이 시작한 해제에 적용하지 않는다."""
+        first = self.store.begin_release("A-1", "팀원1", "test")
+        self.finish(Result("unreadable"))
+        self.assertEqual(self.store.finish_release(first, Result("absent")), "unknown")
+        with mock.patch("soar_engine.store.stamp", return_value=stamp(datetime.now(KST) + timedelta(seconds=1))):
+            second = self.store.begin_release("A-1", "팀원2", "test")
+        for status in ("absent", "refused", "unreadable"):
+            self.assertEqual(self.store.finish_release(first, Result(status)), "releasing")
+        self.assertEqual(self.store.finish_release(second, Result("absent")), "released")
+        self.assertEqual(self.store.finish_release(second, Result("refused")), "released")  # 끝난 것은 바꾸지 않는다
+        self.assertEqual(self.store.get_action("A-1")["released_by"], "팀원2")
 
     def test_refused_goes_back(self):
         self.store.begin_release("A-1", "팀원", "test")
-        self.assertEqual(self.store.finish_release("A-1", Result("refused", error="UnauthorizedOperation")), "active")
+        self.assertEqual(self.finish(Result("refused", error="UnauthorizedOperation")), "active")
         a = self.store.get_action("A-1")
         self.assertEqual((a["released_by"], a["releasing_at"], a["release_from"]), (None, None, None))
         self.assertIn("UnauthorizedOperation", self.last("notices")["body"])
@@ -503,14 +517,19 @@ class ReleaseTest(ActBase):
         with self.store.db:
             self.store.db.execute("UPDATE actions SET state = 'unknown', doing = 'block'")
         self.store.begin_release("A-1", "팀원", "test")
-        self.assertEqual(self.store.finish_release("A-1", Result("refused")), "unknown")
+        self.assertEqual(self.finish(Result("refused")), "unknown")
         a = self.store.get_action("A-1")
         self.assertEqual((a["doing"], a["released_by"], a["releasing_at"]), ("block", None, None))
+
+    def test_finish_needs_begin(self):
+        with self.assertRaises(ValueError):
+            self.finish(Result("absent"))
+        self.assertEqual(self.store.get_action("A-1")["state"], "active")
 
     def test_every_try_is_kept(self):
         for by in ("팀원1", "팀원2"):
             self.store.begin_release("A-1", by, "test")
-            self.store.finish_release("A-1", Result("unreadable"))
+            self.finish(Result("unreadable"))
         tries = [t["detail"] for t in self.rows("timeline", where="what = 'releasing'")]
         self.assertEqual(tries, ["팀원1, test", "팀원2, test"])
 
@@ -524,7 +543,7 @@ class ReleaseTest(ActBase):
         for status in ("mismatch", "present", "unreadable", "accepted"):
             with self.subTest(status=status):
                 self.assertTrue(self.store.begin_release("A-1", "팀원", "test"))
-                self.assertEqual(self.store.finish_release("A-1", Result(status)), "unknown")
+                self.assertEqual(self.finish(Result(status)), "unknown")
                 self.assertEqual(self.store.get_action("A-1")["doing"], "release")
                 self.assertIn("차단 해제를 하였으나 확인이 필요", self.last("notices")["body"])
 

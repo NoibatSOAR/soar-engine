@@ -343,7 +343,7 @@ class Playbook:
             found = Result("unreadable", error="관찰 모드라 확인하지 않음")
 
         if state == "releasing":
-            return self.store.finish_release(f"A-{a['action_id']}", found) != state
+            return self.store.finish_release(a, found) != state
         if doing == "block" and found.status == "present":
             at = stamp()
             effect = {"effect_at": at} if found.cleared else {}
