@@ -210,6 +210,17 @@ class ActTest(ActBase):
         self.assertEqual(self.suspend(at=released), ("act", "rule"))
         self.assertIn("해제 후 재발", self.last("notices")["body"])
 
+    def test_unknown_release_of_a_block_never_confirmed(self):
+        """정지도 해제도 확인하지 못했다가 걸려 있는 것을 읽으면, 그때가 처음 확인한 시각이다."""
+        self.account.answers["check"] = [Result("unreadable")] * 5
+        self.suspend()
+        self.store.begin_release("A-1", "팀원", "test")
+        self.store.finish_release("A-1", Result("unreadable"))
+        self.assertTrue(self.book.settle(self.action(), 1))
+        a = self.action()
+        self.assertEqual((a["state"], a["effect_at"]), ("active", a["confirmed_at"]))
+        self.assertEqual(self.suspend(at=datetime.now(KST) + timedelta(seconds=1)), ("notify", "still_after"))
+
 
 class AlreadyTest(ActBase):
     """이미 조치한 대상. 조치를 확인한 시각과 경보가 난 시각을 견준다."""

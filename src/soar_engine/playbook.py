@@ -341,7 +341,11 @@ class Playbook:
             return change(action_id, state, "active", note, confirmed_at=at, error=None, **effect)
         if state == "unknown" and doing == "release" and found.status == "present":
             note = action_notice(a, "release_failed", "release", "[해제 실패] {} 하였으나 아직 걸려 있습니다.")
-            return change(action_id, state, "active", note, **NOT_RELEASED)
+            at = stamp()  # 정지를 확인하지 못한 채 해제를 요청했으면 걸린 것을 지금 처음 확인한 것이다
+            seen = {"confirmed_at": a["confirmed_at"] or at}
+            if found.cleared:
+                seen["effect_at"] = a["effect_at"] or at
+            return change(action_id, state, "active", note, **NOT_RELEASED, **seen)
         if state == "unknown" and doing == "release" and found.status == "absent":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
             return change(action_id, state, "released", note, released_at=stamp())
