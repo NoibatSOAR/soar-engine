@@ -9,6 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from soar_engine.ingest import KINDS
+from soar_engine.msgacct import NAME
 
 MODES = ("observe", "respond")  # 관찰은 "했을 것"만 적고, 대응은 실제로 조치한다
 NO_ACCOUNT_RULE = "102001"  # 로그인하지 않은 접속. 정지할 계정이 없어 알림만 할 수 있다
@@ -85,6 +86,19 @@ def _list_of(kind: type) -> Callable[[object], str | None]:
     return lambda v: None if isinstance(v, list) and all(type(i) is kind for i in v) else f"{name}의 목록이어야 함"
 
 
+def _names(v: object) -> str | None:
+    # 공백이나 대문자가 섞인 이름은 어느 계정과도 맞지 않아, 예외로 둔 줄 알고 정지된다
+    if bad := _list_of(str)(v):
+        return bad
+    wrong = [n for n in v if not NAME.fullmatch(n)]
+    return f"계정 이름이 될 수 없음: {', '.join(map(repr, wrong))}" if wrong else None
+
+
+def _reasons(v: object) -> str | None:
+    ok = isinstance(v, list) and v and all(isinstance(i, str) and i.strip() for i in v)
+    return None if ok else "빈 글자가 없는 목록이어야 함"
+
+
 # 파일에 있어야 하는 칸 전부. 빠지거나 더 있으면 시작하지 않는다. 칸 이름을 잘못 적은 것을 여기서 잡는다
 FIELDS = {
     "name": _text,
@@ -107,14 +121,14 @@ FIELDS = {
     "messenger.auto_suspend_rules": _list_of(int),
     "messenger.notify_only_rules": _list_of(int),
     "messenger.max_suspend_per_run": _int(1, 100),
-    "messenger.exempt_users": _list_of(str),
+    "messenger.exempt_users": _names,
     "messenger.api.host": _maybe_text,
     "messenger.api.port": _int(1, 65535),
     "messenger.api.ca_file": _maybe_text,
     "messenger.api.timeout_s": _seconds,
     "messenger.screen_release.rule_id": _int(1, 999999),
     "release.warn_after_min": _int(1, 10080),
-    "release.reasons": _list_of(str),
+    "release.reasons": _reasons,
 }
 TABLES = {path.rpartition(".")[0] for path in FIELDS} | {"ip", "messenger"}
 
@@ -183,6 +197,9 @@ def load(path: Path, mode: str | None = None) -> Policy:
 def _flatten(table: dict, prefix: str = "") -> dict:
     out = {}
     for k, v in table.items():
+        if "." in k:  # ["ip.waf"]처럼 점이 든 이름은 표 안의 칸과 같은 이름이 되어 그 값을 조용히 덮는다
+            out[f'{prefix}"{k}"'] = v
+            continue
         path = prefix + k
         # 표가 올 자리에 온 표만 펼친다. 값이 올 자리에 온 표는 그대로 두어 틀린 값으로 잡힌다
         if isinstance(v, dict) and path not in FIELDS:

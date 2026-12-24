@@ -66,6 +66,22 @@ class PolicyTest(unittest.TestCase):
                 self.assertIn(re.split(" =", new)[0], self.problems({old: new}))
         self.assertIn("ip.exempt_cidrs", self.problems({'"192.0.2.10/32"': '"192.0.2.10/24"'}))
 
+    def test_names_that_match_no_account(self):
+        for name in ("user1 ", "User1", ""):
+            with self.subTest(name=name):
+                self.assertIn(repr(name), self.problems({"exempt_users = []": f'exempt_users = ["{name}"]'}))
+
+    def test_quoted_name_does_not_replace_a_value(self):
+        got = self.problems({"[release]": '["ip.waf"]\nrepeat_count = 1\n[release]'})
+        self.assertIn('"ip.waf": 모르는 칸', got)
+        self.assertIn('ip."waf.repeat_count": 모르는 칸', self.problems({"[ip.nacl]": '"waf.repeat_count" = 1\n[ip.nacl]'}))
+
+    def test_release_needs_reasons(self):
+        old = 'reasons = ["false_positive", "test", "action_done", "other"]'
+        for new in ("[]", '["test", " "]'):
+            with self.subTest(new=new):
+                self.assertIn("release.reasons", self.problems({old: f"reasons = {new}"}))
+
     def test_all_problems_are_reported_at_once(self):
         got = self.problems({"max_active = 5 ": "max_active = 0 ", "attempts = 5": "attempts = 0"})
         self.assertEqual(len(got.splitlines()), 2)
