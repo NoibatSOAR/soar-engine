@@ -1,8 +1,8 @@
 """SQLite 저장. 받은 경보(events), 테스트 실행, 판단, 조치, 일어난 일, 보낼 알림을 다룬다.
 
 DB의 시각은 모두 한국 시간이고 길이가 같아 글자로 견주어도 순서가 맞다.
-조치의 상태는 change_state로만 바꾼다. 읽어 둔 조치가 그 뒤로 바뀌지 않았을 때만 바꾸므로
-엔진과 noibatctl이 같은 조치를 동시에 건드려도 하나만 성공한다.
+조치의 상태는 change_state로만 바꾼다. 상태가 바뀔 때마다 revision이 오르고, 읽어 둔 revision이 그대로일 때만
+바꾸므로 엔진과 noibatctl이 같은 조치를 동시에 건드려도 하나만 성공한다.
 """
 
 import json
@@ -27,7 +27,7 @@ MOVES = {
     "releasing": {"active", "unknown", "released"},
 }
 
-# 해제하지 않은 것으로 되돌릴 때 비우는 칸
+# 해제하지 않은 것으로 되돌릴 때 비우는 칸. 해제가 거절되면 시도하기 전의 값으로 되돌린다
 NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", "release_path", "released_by", "release_reason"))
 
 # 경보가 난 시각. playbook.time_of와 같은 뜻이다
@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS actions (
     target_type    TEXT NOT NULL,
     target_value   TEXT NOT NULL,
     state          TEXT NOT NULL,
+    revision       INTEGER NOT NULL DEFAULT 0,        -- 상태가 바뀐 횟수
     rule_number    INTEGER,                           -- 네트워크 ACL 규칙 번호. 계정이면 NULL
     before_state   TEXT,                              -- 조치하기 전에 읽은 상태
     alert_ids      TEXT NOT NULL,                     -- 조건을 채운 경보들 (JSON)
@@ -356,7 +357,9 @@ class Store:
             "releasing_at": stamp(), "release_from": a["state"],
             "release_path": "command", "released_by": by, "release_reason": reason,
         }  # fmt: skip
-        return a | fields | {"state": "releasing"} if self.change_state(a, "releasing", **fields) else None
+        if not self.change_state(a, "releasing", **fields):
+            return None
+        return a | fields | {"state": "releasing", "revision": a["revision"] + 1, "before": a}
 
     def finish_release(self, a: dict, result: Result) -> str:
         """begin_release가 돌려준 조치에 해제의 결과를 적고 알림을 남긴다. 바뀐 상태를 돌려준다.
@@ -372,9 +375,8 @@ class Store:
             who = f"푼 사람 {a['released_by']}, 이유 {a['release_reason']}"
             note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
         elif result.status == "refused":
-            to = a["release_from"]
-            # 앞선 해제도 결과를 모르면 누가 풀었는지 남겨 둔다
-            fields = {"releasing_at": None} if a["doing"] == "release" else NOT_RELEASED | {"doing": a["doing"]}
+            # 앞선 해제도 결과를 모르면 그 해제를 한 사람과 이유가 남아 있어야 한다
+            to, fields = a["release_from"], {k: a["before"][k] for k in NOT_RELEASED}
             why = result.error or "거절됨"
             note = action_notice(a, "release_failed", "release", f"[해제 실패] {{}} 하지 못했습니다. {why}")
         else:
@@ -388,11 +390,10 @@ class Store:
         if to not in MOVES.get(state, ()):
             raise ValueError(f"조치의 상태를 {state}에서 {to}로 바꿀 수 없음")
         sets = "".join(f", {k} = :{k}" for k in fields)
-        # 결과 불명 → 해제 → 결과 불명처럼 같은 상태로 돌아올 수 있어 해제를 시작한 시각도 본다
+        # 결과 불명 → 해제 → 결과 불명처럼 같은 상태로 돌아올 수 있어 상태가 아니라 바뀐 횟수를 견준다
         cur = self.db.execute(
-            f"UPDATE actions SET state = :to_{sets}"
-            " WHERE action_id = :id_ AND state = :from_ AND releasing_at IS :releasing_",
-            fields | {"to_": to, "id_": action_id, "from_": state, "releasing_": a["releasing_at"]},
+            f"UPDATE actions SET state = :to_, revision = revision + 1{sets} WHERE action_id = :id_ AND revision = :rev_",
+            fields | {"to_": to, "id_": action_id, "rev_": a["revision"]},
         )
         if cur.rowcount != 1:
             return False

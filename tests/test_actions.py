@@ -549,17 +549,38 @@ class ReleaseTest(ActBase):
         first = self.store.begin_release("A-1", "팀원1", "test")
         self.finish(Result("unreadable"))
         self.assertEqual(self.store.finish_release(first, Result("absent")), "unknown")
-        with mock.patch("soar_engine.store.stamp", return_value=stamp(datetime.now(KST) + timedelta(seconds=1))):
-            second = self.store.begin_release("A-1", "팀원2", "test")
+        second = self.store.begin_release("A-1", "팀원2", "test")
         for status in ("absent", "refused", "unreadable"):
             self.assertEqual(self.store.finish_release(first, Result(status)), "releasing")
         self.assertEqual(self.store.finish_release(second, Result("absent")), "released")
         self.assertEqual(self.store.finish_release(second, Result("refused")), "released")  # 끝난 것은 바꾸지 않는다
         self.assertEqual(self.store.get_action("A-1")["released_by"], "팀원2")
 
+    def test_old_reading_after_two_refused_tries(self):
+        """풀었는데 확인하지 못한 뒤 다시 시도한 해제가 거절되면 겉보기에는 처음과 같다. 그래도 앞서 읽은 기록으로 바꾸지 않는다."""
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET state = 'unknown', doing = 'block'")
+        old = self.store.get_action("A-1")
+        for by, status in (("팀원1", "refused"), ("팀원2", "refused")):
+            self.store.finish_release(self.store.begin_release("A-1", by, "test"), Result(status))
+        same = self.store.get_action("A-1")
+        self.assertEqual(same | {"revision": 0, "error": None}, old | {"revision": 0, "error": None})
+        self.assertFalse(self.store.change_state(old, "failed"))
+        self.assertTrue(self.store.change_state(same, "failed"))
+
+    def test_refused_keeps_the_earlier_try(self):
+        """앞선 해제의 결과를 모르는데 다음 해제가 거절되면, 실제로 풀었을 수 있는 앞사람의 이름과 이유를 남긴다."""
+        self.store.finish_release(self.store.begin_release("A-1", "팀원1", "test"), Result("unreadable"))
+        first = self.store.get_action("A-1")
+        a = self.store.begin_release("A-1", "팀원2", "false_positive")
+        self.assertEqual(self.store.finish_release(a, Result("refused")), "unknown")
+        now = self.store.get_action("A-1")
+        self.assertEqual((now["released_by"], now["release_reason"], now["doing"]), ("팀원1", "test", "release"))
+        self.assertEqual(now["releasing_at"], first["releasing_at"])
+
     def test_refused_goes_back(self):
-        self.store.begin_release("A-1", "팀원", "test")
-        self.assertEqual(self.finish(Result("refused", error="UnauthorizedOperation")), "active")
+        a = self.store.begin_release("A-1", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("refused", error="UnauthorizedOperation")), "active")
         a = self.store.get_action("A-1")
         self.assertEqual((a["released_by"], a["releasing_at"], a["release_from"]), (None, None, None))
         self.assertIn("UnauthorizedOperation", self.last("notices")["body"])
@@ -567,8 +588,8 @@ class ReleaseTest(ActBase):
     def test_refused_goes_back_to_unknown(self):
         with self.store.db:
             self.store.db.execute("UPDATE actions SET state = 'unknown', doing = 'block'")
-        self.store.begin_release("A-1", "팀원", "test")
-        self.assertEqual(self.finish(Result("refused")), "unknown")
+        a = self.store.begin_release("A-1", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("refused")), "unknown")
         a = self.store.get_action("A-1")
         self.assertEqual((a["doing"], a["released_by"], a["releasing_at"]), ("block", None, None))
 
