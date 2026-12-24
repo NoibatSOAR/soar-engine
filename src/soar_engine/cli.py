@@ -77,15 +77,22 @@ def replay(source: Path, out: Path, rules: policy.Policy, since: datetime | None
 
 def _claim(path: Path) -> None:
     """새 파일을 만들어 이름을 차지한다. 이미 있으면 Failed. 같은 이름으로 둘이 시작해도 하나만 계속한다."""
+    for old in _parts(path)[1:]:  # 지워진 DB가 남긴 것이면 새 DB에 섞이고, 실패했을 때 _remove가 지우게 된다
+        if old.exists():
+            raise Failed(f"이미 있는 파일이 새 DB에 섞일 수 있음: {old}")
     try:
         path.open("x").close()
     except FileExistsError:
         raise Failed(f"이미 있는 파일에는 쓰지 않음: {path}") from None
 
 
+def _parts(db: Path) -> list[Path]:
+    return [db.with_name(db.name + suffix) for suffix in ("", "-wal", "-shm")]
+
+
 def _remove(db: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
-        db.with_name(db.name + suffix).unlink(missing_ok=True)
+    for path in _parts(db):
+        path.unlink(missing_ok=True)
 
 
 def _replay(args: argparse.Namespace) -> None:

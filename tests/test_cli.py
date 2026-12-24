@@ -85,6 +85,12 @@ class ReplayTest(CommandBase):
         db.close()
         self.assertRegex(self.replay()[1], r"102002 +would_act +rule +1")
 
+    def test_leftovers_of_an_old_result_are_kept(self):
+        old = self.out.with_name(self.out.name + "-wal")
+        old.write_bytes(b"old")
+        self.assertIn("이미 있는 파일", self.replay()[2])
+        self.assertEqual((old.read_bytes(), self.out.exists()), (b"old", False))
+
     def test_result_someone_else_made_is_kept(self):
         """원본을 읽는 사이에 다른 사람이 같은 이름으로 결과를 만들어도 지우거나 섞지 않는다."""
         real = cli._claim
