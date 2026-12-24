@@ -76,9 +76,11 @@ class Verdict:
 
 
 def time_of(event: dict) -> datetime | None:
-    """경보가 난 시각. 로그에 찍힌 시각을 쓰고, 못 읽었으면 Wazuh가 경보를 낸 시각을 쓴다."""
-    text = event["occurred_at"] or event["alerted_at"]
-    return datetime.fromisoformat(text) if text else None
+    """경보가 난 시각. 로그에 찍힌 시각을 쓰고, 못 읽었으면 Wazuh가 경보를 낸 시각을 쓴다.
+
+    로그가 경보보다 늦을 수는 없다. 그렇게 적혀 있으면 로그를 남긴 서버의 시계가 앞선 것이라 경보의 시각을 쓴다.
+    """
+    return min((_time(t) for t in (event["occurred_at"], event["alerted_at"]) if t), default=None)
 
 
 def judge(event: dict, policy: Policy, facts: Facts, now: datetime) -> Verdict:

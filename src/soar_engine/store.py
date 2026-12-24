@@ -30,7 +30,8 @@ MOVES = {
 # 해제하지 않은 것으로 되돌릴 때 비우는 칸
 NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", "release_path", "released_by", "release_reason"))
 
-_AT_SQL = "coalesce(occurred_at, alerted_at)"  # 경보가 난 시각
+# 경보가 난 시각. playbook.time_of와 같은 뜻이다
+_AT_SQL = "min(coalesce(occurred_at, alerted_at), coalesce(alerted_at, occurred_at))"
 _OPEN_SQL = ", ".join(f"'{s}'" for s in OPEN)
 
 SCHEMA = (

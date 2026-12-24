@@ -82,6 +82,17 @@ class JudgeTest(Base):
         self.assertEqual(self.judge(rule, user, T0, sec(301), occurred_at=None), ("record", "stale"))
         self.assertEqual(self.judge(rule, user, T0, occurred_at=None, alerted_at=None), ("notify", "no_time"))
 
+    def test_log_time_ahead_of_alert_is_not_trusted(self):
+        """서버의 시계가 앞서도 오래된 경보나 풀기 전의 경보가 새 경보처럼 보이지 않는다."""
+        ahead = {"occurred_at": stamp(sec(3600)), "alerted_at": stamp(T0)}
+        self.assertEqual(self.judge("102002", "user1", T0, sec(301), **ahead), ("record", "stale"))
+        self.put_action("released", "user2", "account", released_at=stamp(sec(10)))
+        self.assertEqual(self.judge("102002", "user2", T0, sec(20), **ahead), ("record", "before_release"))
+        for ip, gap, want in ((IP, 400, "below_repeat"), (IP2, 10, "repeat")):  # 요청 수도 경보의 시각으로 센다
+            for n in range(3):
+                got = self.judge("100001", ip, sec(gap * n), occurred_at=stamp(sec(3600)))
+            self.assertEqual(got[1], want)
+
     def test_no_login_and_no_target(self):
         self.assertEqual(self.judge("102001", None, T0), ("notify", "no_login"))
         self.assertEqual(self.judge("102002", None, T0), ("notify", "no_target"))
