@@ -215,7 +215,7 @@ class Ingestor:
     def _set_aside(self, path: Path, why: str, counts: Counts) -> None:
         """DB에 없는 경보가 되므로 사람이 볼 수 있게 알림도 남긴다. 옮긴 뒤에 적으면 그 사이에 꺼졌을 때 알림이 빠진다."""
         put = _kst(datetime.fromtimestamp(path.stat().st_mtime, KST))  # 이름이 같은 다른 파일과 가른다
-        body = f"[알림] 저장하지 못한 경보 파일을 error 폴더로 옮김: {path.name[:80]}, {put} ({why})"
+        body = f"[알림] 저장할 수 없는 경보 파일이 있음(error 폴더로 옮기며, 못 옮기면 inbox에 남음): {path.name[:80]}, {put} ({why})"
         self.store.add_notice({
             "created_at": _kst(datetime.now(KST)), "reason": "bad_file", "bundle": 1,
             "body": "".join(c if c.isprintable() else "?" for c in body),
