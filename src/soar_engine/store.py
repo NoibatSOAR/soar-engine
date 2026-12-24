@@ -307,6 +307,9 @@ class Store:
             action_id = None
             if action:
                 action_id = self._insert("actions", action | {"alert_ids": json.dumps(action["alert_ids"])})
+                # 위에서 쓰기를 시작했으므로 여기서 읽은 실행은 저장이 끝날 때까지 바뀌지 않는다
+                if self.current_run()["run_id"] != action["run_id"]:
+                    raise StateChanged(action_id)
                 self._insert(
                     "timeline", {"at": decision["decided_at"], "what": action["state"], "action_id": action_id}
                 )
@@ -431,4 +434,4 @@ def unsure_notice(action: dict, doing: str, error: str | None) -> dict:
 
 
 class StateChanged(Exception):
-    """바꾸려던 조치를 다른 프로그램이 먼저 바꿨다."""
+    """판단하는 사이에 다른 프로그램이 조치나 테스트 실행을 바꿨다."""

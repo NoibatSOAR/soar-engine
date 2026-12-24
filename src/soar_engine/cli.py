@@ -177,8 +177,8 @@ def _run_start(args: argparse.Namespace) -> None:
         raise Failed("실행의 이름이 비었음")
     store = open_store(args.db)
     try:
-        left = store.actions_in(*OPEN)
         run = store.start_run(args.name.strip())
+        left = store.actions_in(*OPEN)  # 시작한 뒤에 봐야 바로 앞에서 저장한 조치도 들어온다
         print(f"시작함: {run['run_id']}. {run['name']} ({run['started_at']}부터)")
         if left:
             names = ", ".join(f"A-{a['action_id']} {a['target_value']}" for a in left)

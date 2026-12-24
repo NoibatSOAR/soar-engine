@@ -130,6 +130,17 @@ class ActTest(ActBase):
         self.assertNotIn("block", self.log)
         self.assertEqual(self.rows("actions"), [])
 
+    def test_new_run_during_lookup(self):
+        """조회하는 사이에 새 테스트 실행이 시작되면, 앞선 실행의 경보로 조치하지 않는다."""
+        def started():
+            self.store.start_run("2차", stamp(datetime.now(KST) + timedelta(seconds=1)))
+            return Result("not_blocked")
+
+        self.account.answers["lookup"] = [started]
+        self.add("102002", "user1", datetime.now(KST))
+        self.assertEqual(self.book.step(), {("again", "state_changed"): 1, ("record", "stale"): 1})
+        self.assertEqual((self.rows("actions"), self.log), ([], ["lookup"]))
+
     def test_refused(self):
         self.account.answers["block"] = [Result("refused", error="429 rate_limited, 59초 뒤에 다시 받음")]
         self.suspend()
