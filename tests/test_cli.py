@@ -204,6 +204,9 @@ class LiveTest(CommandBase):
         self.put("unknown", "user1", 0, doing="block")
         self.assertRegex(self.status("--policy", self.policy), r"결과 불명 .*30초가 안 돼 아직 모름")
         self.assertEqual(self.states(), ["unknown"])
+        self.put("unknown", "user2", doing="release", releasing_at=stamp())  # 해제가 늦게 처리될 수 있다
+        self.modules["account"].on = {"user2": None}
+        self.assertRegex(self.status("--policy", self.policy), r"user2 +결과 불명 .*30초가 안 돼 아직 모름")
 
     def test_status_check_finds_what_was_released_outside(self):
         for user in ("user1", "user2", "user3"):

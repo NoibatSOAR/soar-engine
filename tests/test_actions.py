@@ -362,6 +362,18 @@ class AlreadyTest(ActBase):
         self.assertEqual(self.again(-1), ("record", "already"))
         self.assertEqual((self.log, self.action()["state"]), (["check"], "active"))
 
+    def test_status_sees_the_effect_first(self):
+        """엔진이 읽는 사이에 status가 연결이 끊긴 것을 먼저 적으면, 옛 기록으로 한 판단을 저장하지 않는다."""
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET effect_at = NULL")
+
+        def raced():
+            self.store.set_time(self.action(), "effect_at")
+            return Result("unreadable")
+
+        self.account.answers["check"] = [raced]
+        self.assertEqual(self.judge("102050", "user1", self.t + timedelta(milliseconds=1)), ("again", "state_changed"))
+
     def test_evidence_of_what_came_after(self):
         """조치한 뒤에도 이어진 공격은 그 요청들을 모두 근거로 남긴다."""
         self.put_action("active", at=self.t, rule_number=10)
@@ -974,6 +986,10 @@ class ReleaseTest(ActBase):
     def test_rule_was_replaced(self):
         a = self.store.begin_release("A-1", "팀원", "test")
         self.assertEqual(self.store.finish_release(a, Result("mismatch")), "unknown")
+        self.ip.on.clear()
+        self.assertTrue(self.book.settle(self.store.get_action("A-1"), 1))
+        a = self.store.get_action("A-1")
+        self.assertEqual((a["state"], a["release_path"], a["released_by"]), ("released", "outside", None))  # 이 명령이 푼 것이 아니다
 
     def test_not_confirmed(self):
         for status in ("mismatch", "present", "unreadable", "accepted"):
