@@ -368,7 +368,7 @@ class Store:
         if a["state"] != "releasing":
             raise ValueError("begin_release가 돌려준 조치가 아님")
         if result.status == "absent":
-            to, fields = "released", {"released_at": stamp()}
+            to, fields = "released", {"released_at": stamp(result.seen_at)}
             who = f"푼 사람 {a['released_by']}, 이유 {a['release_reason']}"
             note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
         elif result.status == "refused":

@@ -10,7 +10,7 @@ from soar_engine import blocker
 from soar_engine.blocker import Result, verify
 from soar_engine.playbook import Playbook
 from soar_engine.store import KST, stamp
-from tests.test_playbook import IP, IP2, Base
+from tests.test_playbook import IP, IP2, T0, Base
 
 
 class Fake:
@@ -85,7 +85,7 @@ class ActTest(ActBase):
         self.assertEqual(self.log, ["lookup", "block", "check"])
         a = self.action()
         self.assertEqual((a["state"], a["rule_number"], a["before_state"]), ("active", None, "not_blocked"))
-        self.assertTrue(a["planned_at"] <= a["requested_at"] <= a["confirmed_at"] == a["effect_at"])
+        self.assertTrue(a["planned_at"] <= a["requested_at"] <= a["confirmed_at"] <= a["effect_at"])
         self.assertEqual(self.states(), ["planned", "requested", "active"])
         self.assertEqual(self.last("decisions")["action_id"], a["action_id"])
         n = self.rows("notices")
@@ -192,6 +192,17 @@ class ActTest(ActBase):
         self.suspend()
         self.assertEqual((self.action()["state"], self.action()["effect_at"]), ("active", None))
         self.assertIn("끊긴 것은 아직", self.last("notices")["body"])
+
+    def test_setting_and_effect_have_their_own_times(self):
+        """정지된 것을 먼저 보고 연결이 끊긴 것을 나중에 보면 두 시각을 따로 적는다."""
+        at = [datetime.now(KST) + timedelta(seconds=n) for n in range(3)]
+        self.account.answers["check"] = [Result("present", cleared=False)] * 2
+        with mock.patch.object(blocker, "datetime") as clock:
+            clock.now.return_value.astimezone.side_effect = at
+            self.suspend()
+        a = self.action()
+        self.assertEqual((a["confirmed_at"], self.log.count("check")), (stamp(at[0]), 3))
+        self.assertIsNotNone(a["effect_at"])
 
     def test_not_confirmed(self):
         for i, answer in enumerate((Result("absent"), Result("unreadable", error="시간 초과"), OSError("버그"))):
@@ -600,6 +611,19 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(self.read(u, u), ("unreadable", 2, 1))
         self.assertEqual(self.read(Result("present", cleared=False), u)[0], "present")
         self.assertEqual(self.read(p, u, want="absent")[0], "present")
+
+    def test_first_time_seen(self):
+        p, half, a = Result("present"), Result("present", cleared=False), Result("absent")
+        for answers, first in (([half, half, p], 1), ([half, a, half, p], 2), ([half, a], None), ([a, a], None)):
+            module, times = mock.Mock(), [T0 + timedelta(seconds=n) for n in (1, 2, 3)]
+            module.check.side_effect = list(answers)
+            with (
+                self.subTest(answers=answers), mock.patch.object(blocker.time, "sleep"),
+                mock.patch.object(blocker, "datetime") as clock,
+            ):  # fmt: skip
+                clock.now.return_value.astimezone.side_effect = times
+                got = verify(module, "x", None, "present", len(answers))
+                self.assertEqual(got.seen_at, first and times[first - 1])
 
 
 if __name__ == "__main__":

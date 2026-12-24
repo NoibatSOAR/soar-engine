@@ -351,10 +351,9 @@ class Playbook:
         if state == "releasing":
             return self.store.finish_release(a, found) != state
         if doing == "block" and found.status == "present":
-            at = stamp()
-            effect = {"effect_at": at} if found.cleared else {}
+            effect = {"effect_at": stamp()} if found.cleared else {}  # 연결은 정지한 뒤에 끊기므로 더 늦을 수 있다
             note = self._active_notice(a, found)
-            return change(a, "active", note, confirmed_at=at, error=None, **effect)
+            return change(a, "active", note, confirmed_at=stamp(found.seen_at), error=None, **effect)
         if state == "unknown" and doing == "release" and found.status == "present":
             note = action_notice(a, "release_failed", "release", "[해제 실패] {} 하였으나 아직 걸려 있습니다.")
             at = stamp()  # 정지를 확인하지 못한 채 해제를 요청했으면 걸린 것을 지금 처음 확인한 것이다
@@ -364,7 +363,7 @@ class Playbook:
             return change(a, "active", note, **NOT_RELEASED, **seen)
         if state == "unknown" and doing == "release" and found.status == "absent":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
-            return change(a, "released", note, released_at=stamp())
+            return change(a, "released", note, released_at=stamp(found.seen_at))
         if state == "unknown" and found.status == "absent":
             note = action_notice(a, "failed", "block", "[실패] {} 하였으나 걸려 있지 않습니다.")
             return change(a, "failed", note)
