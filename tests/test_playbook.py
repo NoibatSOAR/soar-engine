@@ -207,6 +207,15 @@ class JudgeTest(Base):
 
 
 class ScreenReleaseTest(Base):
+    def test_alert_before_a_person_released(self):
+        """엔진이 정지하지 않은 계정도 사람이 푼 뒤에는, 풀기 전에 난 경보로 정지하지 않는다."""
+        late = self.add("102002", "user1", sec(4))
+        self.assertEqual(self.judge("102005", "user1", sec(5), actor="admin1"), ("record", "screen_release"))
+        self.assertEqual(self.judge("102002", "user1", sec(4), sec(6)), ("record", "before_release"))
+        self.assertEqual(self.judge("102002", "user2", sec(4), sec(6)), ("would_act", "rule"))
+        self.assertEqual(self.book.handle(late, sec(6)), ("would_act", "rule"))  # 뒤에 저장한 경보는 보지 않는다
+        self.assertEqual(self.judge("102002", "user1", sec(6)), ("record", "already"))
+
     def test_not_ours(self):
         self.assertEqual(self.judge("102005", "user1", T0, actor="admin1"), ("record", "screen_release"))
         self.assertEqual(self.rows("notices"), [])

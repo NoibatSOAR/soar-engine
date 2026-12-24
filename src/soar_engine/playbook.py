@@ -389,7 +389,7 @@ class Playbook:
         observe, run_id = self.policy.mode == "observe", self.run["run_id"]
         # 걸린 조치를 먼저 읽는다. 뒤에 읽으면 그 사이에 풀렸을 때 푼 시각을 모르는 채 앞선 경보로 다시 조치한다
         found = self.store.open_action(kind, target)
-        released = self.store.last_release(kind, target)
+        released = self.store.last_release(kind, target, event["seq"])
         requests = []
         if event["kind"] == "waf" and at:
             requests = self.store.requests_near(target, stamp(at), event["seq"], self.policy.repeat_count)
