@@ -58,7 +58,7 @@ class Facts:
 
     run_start: datetime
     released_at: datetime | None = None  # 이 대상을 마지막으로 푼 시각
-    requests: list[tuple[str, str]] = field(default_factory=list)  # 이 주소의 가까운 웹 공격 요청 (시각, 경보 id)
+    requests: list[tuple[str, str, str]] = field(default_factory=list)  # 이 주소의 가까운 웹 공격 요청. requests_near의 답
     open: dict | None = None  # 이 대상에 걸려 있는 조치
     would: dict | None = None  # 관찰 모드에서 이 실행에 "했을 것"으로 적은 조치
     blocked_ips: int = 0
@@ -117,7 +117,7 @@ def judge(event: dict, policy: Policy, facts: Facts, now: datetime) -> Verdict:
         reason = "repeat"
     # 무엇을 근거로 했는지는 여기서부터 어느 줄에서 끝나든 남긴다
     evidence = {
-        "alert_ids": tuple(alert_id for _, alert_id in near) or (event["alert_id"],),
+        "alert_ids": tuple(r[1] for r in near) or (event["alert_id"],),
         "first_at": near[0][0] if near else stamp(at),
     }
 
@@ -155,19 +155,29 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
     return Verdict("notify", "screen_release", who, closes="screen", closing=action)
 
 
-def _burst(facts: Facts, at: datetime, window: timedelta, count: int) -> list[tuple[str, str]]:
-    """at의 요청을 끼고 window 안에 이어진 요청들. count건이 되면 그 count건, 안 되면 가장 많은 것.
+def _burst(facts: Facts, at: datetime, window: timedelta, count: int) -> list[tuple[str, str, str]]:
+    """at의 요청을 끼고 window 안에 이어진 서로 다른 요청들. count건이 되면 그 count건, 안 되면 가장 많은 것.
 
-    테스트 실행 전과 풀기 전의 요청은 세지 않는다.
+    한 요청의 경보가 여럿이면 at에서 가까운 것 하나로 친다. 테스트 실행 전과 풀기 전의 요청은 세지 않는다.
     """
     since = max(facts.run_start, facts.released_at or facts.run_start)
     near = [(t, r) for r in facts.requests if (t := _time(r[0])) >= since]
-    for size in range(min(count, len(near)), 0, -1):
-        for i in range(len(near) - size + 1):
-            part = near[i : i + size]
-            if part[0][0] <= at <= part[-1][0] and part[-1][0] - part[0][0] <= window:
-                return [r for _, r in part]
-    return []
+    best, most = [], 0
+    for i, (first, _) in enumerate(near):
+        if first > at or most == count:
+            break
+        seen = set()
+        for j in range(i, len(near)):
+            t, (_, _, request_id) = near[j]
+            if t - first > window:
+                break
+            seen.add(request_id)
+            if t >= at and most < len(seen) <= count:
+                best, most = near[i : j + 1], len(seen)
+    picked: dict[str, tuple[str, str, str]] = {}
+    for _, r in sorted(best, key=lambda x: abs(x[0] - at)):
+        picked.setdefault(r[2], r)
+    return sorted(picked.values())
 
 
 def _bad_target(event: dict) -> str:

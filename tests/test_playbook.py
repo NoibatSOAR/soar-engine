@@ -1,3 +1,4 @@
+import itertools
 import json
 import sqlite3
 import unittest
@@ -103,6 +104,18 @@ class JudgeTest(Base):
         self.judge("100001", IP, sec(0), request_id="a")
         self.judge("100002", IP, sec(2), request_id="a")
         self.assertEqual(self.judge("100001", IP, sec(1), sec(2), request_id="b"), ("record", "below_repeat"))
+
+    def test_order_of_saving_does_not_hide_a_burst(self):
+        """한 요청의 경보가 앞뒤에 나뉘어 있을 때, 5분 안에 드는 쪽을 두고 다른 쪽을 세지 않는다."""
+        alerts = (("a", 0), ("a", 2), ("c", 300.5), ("b", 1))  # b, a, c는 299.5초 안의 세 요청
+        for n, order in enumerate(itertools.permutations(alerts)):
+            with self.subTest(order=order):
+                got = [self.judge("100001", f"8.8.4.{n}", sec(s), sec(301), request_id=r) for r, s in order]
+                self.assertNotEqual(got[-1][1], "below_repeat")
+                ids = json.loads(self.rows("decisions", where="reason = 'repeat'")[-1]["alert_ids"])
+                asked = [self.rows("events", where=f"alert_id = '{i}'")[0]["request_id"] for i in ids]
+                self.assertEqual(sorted(asked), ["a", "b", "c"])
+        self.assertEqual(n, 23)
 
     def test_three_requests_in_five_minutes(self):
         self.assertEqual(self.judge("100001", IP, sec(0)), ("record", "below_repeat"))
