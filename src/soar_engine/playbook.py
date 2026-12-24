@@ -423,6 +423,8 @@ class Playbook:
         text = "[조치됨] {} 확인했습니다."
         if found.cleared is False:
             text += " 연결이 모두 끊긴 것은 아직 확인하지 못했습니다."
+        if not a["accepted_at"]:
+            text += " 요청의 답을 받지 못해, 사람이 먼저 조치한 것일 수도 있습니다."
         if self.store.last_release(a["target_type"], a["target_value"]):
             text += " 해제 후 재발입니다."
         return action_notice(a, "active", "block", text)

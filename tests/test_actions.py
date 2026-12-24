@@ -219,6 +219,9 @@ class ActTest(ActBase):
         self.account.on["user1"] = None  # 서버가 뒤늦게 처리했다
         self.assertTrue(self.book.settle(self.action(), 1))
         self.assertEqual(self.action()["state"], "active")
+        self.assertIn("사람이 먼저", self.last("notices")["body"])
+        self.suspend("user2")
+        self.assertNotIn("사람이 먼저", self.last("notices")["body"])
 
     def test_no_answer_and_not_there_is_a_failure(self):
         self.account.answers["block"] = [Result("no_answer")]
