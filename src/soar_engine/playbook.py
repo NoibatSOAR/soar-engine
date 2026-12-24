@@ -298,7 +298,9 @@ class Playbook:
         if a["state"] == "releasing" and not _overdue(a):
             return None  # 방금 해제 명령이 시작됐다. 결과는 그 명령이 적는다
         if a["state"] != "active":
-            return None if self.settle(a, 1) else Verdict("notify", "state_unreadable", name)
+            if self.settle(a, 1) or self.store.get_action(name) != a:  # 내가 못 바꿨어도 noibatctl이 먼저 확정했을 수 있다
+                return None
+            return Verdict("notify", "state_unreadable", name)
         module = self.modules[a["target_type"]]
         found = call(module.check, a["target_value"], a["rule_number"], broken="unreadable")
         if found.status == "present":

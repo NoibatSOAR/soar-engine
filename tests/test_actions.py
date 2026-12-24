@@ -360,6 +360,20 @@ class AlreadyTest(ActBase):
         self.assertTrue(self.book.settle(self.action(), 1))
         self.assertEqual(self.action()["state"], "released")
 
+    def test_status_settles_first(self):
+        """결과 불명을 읽는 사이에 noibatctl status가 먼저 확정해도 이 경보를 놓치지 않는다."""
+        self.unknown("block")
+        self.account.on.clear()
+        old = self.action()
+
+        def raced():
+            self.assertTrue(self.book.settle(old, 1))
+            return Result("absent")
+
+        self.account.answers["check"] = [raced]
+        self.assertEqual(self.again(1), ("act", "rule"))
+        self.assertEqual([a["state"] for a in self.rows("actions")], ["failed", "active"])
+
     def test_release_begins_after_judging(self):
         """화면 해제로 판단한 뒤 저장하기 전에 해제 명령이 시작되면 그 조치를 닫지 않는다."""
         real = self.book._write
