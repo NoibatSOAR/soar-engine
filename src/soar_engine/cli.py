@@ -174,10 +174,14 @@ def _read_back(book: Playbook, a: dict) -> str:
         says = {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음", "changed": "읽는 사이에 바뀜", "too_early": WAIT}
         return says.get(found, "확인하지 못함")
     before = STATES[a["state"]]
-    changed = book.settle(a, 1) and book.store.get_action(f"A-{a['action_id']}")["state"] != "unknown"
-    if changed:
+    done = book.settle(a, 1)
+    after = book.store.get_action(f"A-{a['action_id']}")
+    if done and after["state"] != "unknown":
         return f"방금 확인함({before}이었음)"
-    if just_asked(a) or a["doing"] == "release" and just_asked(a, column="releasing_at"):
+    if not done and after["revision"] != a["revision"]:
+        return "읽는 사이에 바뀜"
+    now = datetime.now(KST)
+    if just_asked(a, now) or a["doing"] == "release" and just_asked(a, now, "releasing_at"):
         return WAIT
     return "확인하지 못함"
 

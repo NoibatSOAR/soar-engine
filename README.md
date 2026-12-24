@@ -99,7 +99,7 @@ from soar_engine.engine import connect
 
 a = store.get_action("A-12")                       # 없으면 None
 module = connect(rules, {a["target_type"]})[a["target_type"]]
-a = store.begin_release("A-12", 푼_사람, 이유)      # 걸려 있는 조치가 아니면 None. 그러면 여기서 끝낸다
+a = store.begin_release("A-12", 푼_사람, 이유)      # 걸려 있는 조치가 아니거나 이미 푼 조치면 None. 그러면 여기서 끝낸다
 sent, found = module.release(a["target_value"], a["rule_number"]), None
 if sent.status in ("accepted", "already_absent", "no_answer"):
     found = verify(module, a["target_value"], a["rule_number"], "absent")

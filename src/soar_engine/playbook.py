@@ -160,7 +160,9 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
         return Verdict("notify", "screen_release", who, closes="screen", closing=facts.closed_unseen)
     if not action:
         return Verdict("record", "screen_release", f"걸려 있는 엔진의 조치가 없음. {who}")
-    if at is None or action["state"] not in ("active", "unknown", "releasing") or at <= _time(action["requested_at"]):
+    ours = action["release_accepted_at"]  # 해제 명령으로 이미 풀었다. 그 뒤에 사람이 걸었다가 푼 것이다
+    open_now = action["state"] in ("active", "unknown", "releasing")
+    if at is None or ours or not open_now or at <= _time(action["requested_at"]):
         return Verdict("record", "screen_release", f"A-{action['action_id']}과 맞지 않음. {who}")
     return Verdict("notify", "screen_release", who, closes="screen", closing=action)
 
@@ -211,7 +213,8 @@ def _already(action: dict, policy: Policy, at: datetime, now: datetime) -> tuple
     if state == "active" and at <= _time(action["effect_at"] or action["confirmed_at"]):
         return "record", f"{name} 조치를 확인하기 전의 경보"
     if state == "releasing" and now - _time(action["releasing_at"]) <= RELEASE_WAIT:
-        return "record", f"{name} 푸는 중"
+        # 해제를 시작한 뒤에 났으면 풀린 뒤의 공격일 수 있다. 어느 쪽인지 아직 모르므로 사람에게 알린다
+        return "notify" if at > _time(action["releasing_at"]) else "record", f"{name} 푸는 중"
     if policy.mode == "observe":
         return "record", f"{name} 관찰 모드라 실제 상태는 확인하지 않음"
     return "read", ""
@@ -336,7 +339,7 @@ class Playbook:
             if self._effect_seen(a, found):  # 효과를 지금 처음 봤으면 그보다 먼저 난 이 경보는 "조치한 뒤에도"가 아니다
                 return None
             return replace(v, outcome="notify", reason="still_after", detail=name)
-        if found.status == "absent" and not just_asked(a):
+        if found.status == "absent" and not just_asked(a, found.at):
             return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside")
         why = TOO_EARLY if found.status == "absent" else found.error or "읽지 못함"
         return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {why}")
@@ -360,7 +363,7 @@ class Playbook:
         found = call(self.modules[a["target_type"]].check, a["target_value"], a["rule_number"], broken="unreadable")
         if self.store.get_action(f"A-{a['action_id']}")["revision"] != a["revision"]:
             return "changed"
-        if found.status == "absent" and just_asked(a):
+        if found.status == "absent" and just_asked(a, found.at):
             return "too_early"
         if found.status == "absent":
             return "absent" if self._released_outside(a, found) else "changed"
@@ -377,7 +380,7 @@ class Playbook:
 
     def _released_outside(self, a: dict, found: Result) -> bool:
         note = action_notice(a, "released_outside", "block", "[풀려 있음] 엔진 밖에서 {} 푼 것으로 보입니다.")
-        return self.store.change_state(a, "released", note, released_at=stamp(found.seen_at), release_path="outside")
+        return self.store.change_state(a, "released", note, released_at=stamp(found.seen_at or found.at), release_path="outside")
 
     def settle(self, a: dict, attempts: int) -> bool:
         """결과를 모르는 조치를 읽어서 확정한다. 상태가 바뀌었으면 True."""
@@ -401,10 +404,16 @@ class Playbook:
             effect = {"effect_at": stamp()} if found.cleared else {}  # 연결은 정지한 뒤에 끊기므로 더 늦을 수 있다
             note = self._active_notice(a, found)
             return change(a, "active", note, confirmed_at=stamp(found.seen_at), error=None, **effect)
-        if state == "unknown" and found.status == "absent" and just_asked(a, found.seen_at) and not a["release_accepted_at"]:
+        ours = a["release_accepted_at"]  # 해제 요청이 풀었다고 답한 시각
+        if state == "unknown" and found.status == "absent" and not ours and just_asked(a, found.at):
             return False
-        if state == "unknown" and doing == "release" and found.status == "present" and just_asked(a, column="releasing_at"):
-            return False  # 답을 못 받은 해제가 늦게 처리될 수 있다
+        if state == "unknown" and doing == "release" and found.status == "present" and just_asked(a, found.at, "releasing_at"):
+            return False  # 답을 못 받은 해제가 늦게 처리되거나, 푼 것이 아직 안 보일 수 있다
+        if state == "unknown" and ours and found.status in ("absent", "present"):
+            text = "[풀림] {} 확인했습니다."
+            if found.status == "present":  # 엔진의 조치로 되살리면 남이 건 것을 이 번호로 풀게 된다
+                text = "[풀림] {} 하였습니다. 지금 걸려 있는 것은 그 뒤에 엔진 밖에서 건 것으로 보입니다."
+            return change(a, "released", action_notice(a, "released", "release", text), released_at=ours)
         if state == "unknown" and doing == "release" and found.status == "present":
             note = action_notice(a, "release_failed", "release", "[해제 실패] {} 하였으나 아직 걸려 있습니다.")
             at = stamp()  # 정지를 확인하지 못한 채 해제를 요청했으면 걸린 것을 지금 처음 확인한 것이다
@@ -414,7 +423,7 @@ class Playbook:
             return change(a, "active", note, **NOT_RELEASED, **seen)
         if state == "unknown" and doing == "release" and found.status == "absent" and a["release_path"] != "outside":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
-            return change(a, "released", note, released_at=stamp(found.seen_at))
+            return change(a, "released", note, released_at=stamp(found.seen_at or found.at))
 
         if state == "unknown" and found.status == "absent" and (doing == "release" or a["accepted_at"]):
             return self._released_outside(a, found)

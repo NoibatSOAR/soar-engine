@@ -7,7 +7,7 @@
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol
 
@@ -31,6 +31,7 @@ class Result:
     error: str | None = None  # 거절되거나 읽지 못한 이유. 기록과 알림에만 쓴다
     cleared: bool | None = None  # check의 present만. 효과까지 확인했으면 True, 아니면 False, 볼 수 없으면 None
     seen_at: datetime | None = None  # verify가 채운다. 바라던 상태를 처음 읽은 시각
+    at: datetime = field(default_factory=lambda: datetime.now().astimezone(), compare=False)  # 이 답을 받은 시각
 
 
 class BlockModule(Protocol):
@@ -68,7 +69,7 @@ def verify(
         now = call(module.check, target, rule_number, broken="unreadable")
         if now.status != "unreadable" or last.status == "unreadable":
             last = now  # 읽지 못한 답으로 앞서 읽은 답을 덮지 않는다
-            seen_at = (seen_at or datetime.now().astimezone()) if now.status == want else None
+            seen_at = (seen_at or now.at) if now.status == want else None
         if now.status == want and now.cleared is not False:
             break
     return replace(last, seen_at=seen_at)

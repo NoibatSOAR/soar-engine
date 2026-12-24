@@ -70,7 +70,8 @@ class ActBase(Base):
         return self.last("actions")
 
     def finish(self, result):
-        return self.store.finish_release(self.store.get_action("A-1"), Result("accepted"), result)
+        sent = Result("accepted" if result.status == "absent" else "no_answer")
+        return self.store.finish_release(self.store.get_action("A-1"), sent, result)
 
     def states(self, action_id=1):
         return [t["what"] for t in self.rows("timeline", where=f"action_id = {action_id}")]
@@ -270,11 +271,9 @@ class ActTest(ActBase):
 
     def test_setting_and_effect_have_their_own_times(self):
         """정지된 것을 먼저 보고 연결이 끊긴 것을 나중에 보면 두 시각을 따로 적는다."""
-        at = [datetime.now(KST) + timedelta(seconds=n) for n in range(3)]
-        self.account.answers["check"] = [Result("present", cleared=False)] * 2
-        with mock.patch.object(blocker, "datetime") as clock:
-            clock.now.return_value.astimezone.side_effect = at
-            self.suspend()
+        at = [datetime.now(KST) + timedelta(seconds=n) for n in range(2)]
+        self.account.answers["check"] = [Result("present", cleared=False, at=t) for t in at]
+        self.suspend()
         a = self.action()
         self.assertEqual((a["confirmed_at"], self.log.count("check")), (stamp(at[0]), 3))
         self.assertIsNotNone(a["effect_at"])
@@ -437,7 +436,10 @@ class AlreadyTest(ActBase):
 
     def test_release_command_is_running(self):
         self.store.begin_release("A-1", "팀원", "test")
-        self.assertEqual(self.again(1), ("record", "already"))
+        self.assertEqual(self.judge("102050", "user1", datetime.now(KST) - timedelta(seconds=1)), ("record", "already"))
+        # 해제를 시작한 뒤에 난 경보는 풀린 뒤의 공격일 수 있다
+        self.assertEqual(self.again(5), ("notify", "already"))
+        self.assertIn("푸는 중", self.last("notices")["body"])
         self.assertEqual(self.log, [])
 
     def test_released_while_records_are_read(self):
@@ -457,7 +459,7 @@ class AlreadyTest(ActBase):
                     self.assertEqual(self.again(1)[0], "record")
                 self.assertNotIn("block", self.log)
                 with self.store.db:  # 다음 경우를 위해 되돌린다
-                    self.store.db.execute("UPDATE actions SET state = 'active', released_at = NULL, releasing_at = NULL")
+                    self.store.db.execute("UPDATE actions SET state = 'active', released_at = NULL, releasing_at = NULL, release_accepted_at = NULL")
 
     def test_release_begins_just_before_reading(self):
         """엔진이 실제 상태를 읽으려는 순간 해제가 시작되면, 결과는 그 명령이 적게 둔다."""
@@ -468,7 +470,7 @@ class AlreadyTest(ActBase):
             return real(event, v)
 
         with mock.patch.object(self.book, "_look", raced):
-            self.assertEqual(self.again(1), ("record", "already"))
+            self.assertEqual(self.again(1), ("notify", "already"))
         self.assertEqual((self.action()["state"], self.log), ("releasing", []))
         self.assertEqual(self.finish(Result("absent")), "released")
 
@@ -945,7 +947,7 @@ class ReleaseTest(ActBase):
         a = self.store.begin_release("A-2", "팀원", "test")
         seen = datetime.fromisoformat(a["requested_at"]) + store.APPLY_WAIT
         for ms, want in ((-1, "unknown"), (0, "released")):
-            found = Result("absent", seen_at=seen + timedelta(milliseconds=ms))
+            found = Result("absent", at=seen + timedelta(milliseconds=ms))
             self.assertEqual(self.store.finish_release(a, Result("no_answer"), found), want)
             a = self.store.begin_release("A-2", "팀원", "test")
 
@@ -981,6 +983,64 @@ class ReleaseTest(ActBase):
         self.assertTrue(self.book.settle(self.action(), 1))
         self.assertEqual(self.judge("102005", "user1", before, actor="admin1"), ("record", "screen_release"))
         self.assertEqual((self.action()["release_path"], self.action()["released_by"]), ("command", "팀원"))
+
+    def accepted(self, found="unreadable"):
+        """1분 전에 정지한 계정을 풀었다는 답은 받았으나 확인하지 못했다. 답을 받은 시각을 돌려준다."""
+        self.suspend()
+        self.waited()
+        a, at = self.store.begin_release("A-2", "팀원", "test"), datetime.now(KST)
+        self.assertEqual(self.store.finish_release(a, Result("accepted", at=at), Result(found)), "unknown")
+        return at
+
+    def test_alert_after_an_accepted_release(self):
+        """풀었다는 답을 받은 뒤에 난 경보는, 풀린 것을 늦게 확인했어도 버리지 않는다."""
+        at = self.accepted()
+        self.account.on.clear()
+        self.assertEqual(self.suspend(at=at + timedelta(milliseconds=1)), ("act", "rule"))
+        self.assertEqual(self.store.get_action("A-2")["released_at"], stamp(at))
+
+    def test_suspended_by_a_person_after_our_release(self):
+        """풀었다는 답을 받은 뒤에 걸려 있으면 남이 건 것이다. 이 번호로 그것을 풀 수 있게 되살리지 않는다."""
+        at = self.accepted("present")
+        self.assertIsNone(self.store.begin_release("A-2", "팀원2", "test"))
+        self.assertFalse(self.book.settle(self.action(), 1))  # 아직은 푼 것이 안 보이는 것일 수 있다
+        self.waited()
+        self.assertTrue(self.book.settle(self.action(), 1))
+        a = self.action()
+        self.assertEqual((a["state"], a["released_by"], a["released_at"]), ("released", "팀원", stamp(at)))
+        self.assertIn("그 뒤에 엔진 밖에서", self.last("notices")["body"])
+        self.assertIsNone(self.store.begin_release("A-2", "팀원2", "test"))
+
+    def test_screen_release_after_our_release(self):
+        at = self.accepted()
+        got = self.judge("102005", "user1", at + timedelta(seconds=1), actor="admin1")
+        self.assertEqual((got, self.action()["state"]), (("record", "screen_release"), "unknown"))
+
+    def test_already_released_is_an_answer(self):
+        """요청한 지 30초가 지나 받은 "이미 풀려 있음"은 뒤의 확인을 못 했어도 믿는다."""
+        self.suspend()
+        self.waited()
+        a, at = self.store.begin_release("A-2", "팀원", "test"), datetime.now(KST)
+        self.assertEqual(self.store.finish_release(a, Result("already_absent", at=at), Result("unreadable")), "released")
+        self.assertEqual((self.action()["release_path"], self.action()["released_at"]), ("outside", stamp(at)))
+
+    def test_answer_read_before_the_wait_was_over(self):
+        """30초가 되기 전에 읽은 답은, 처리하는 사이에 30초가 지나도 믿지 않는다."""
+        self.suspend()
+        self.waited()
+        early = datetime.fromisoformat(self.action()["requested_at"]) + timedelta(seconds=29)
+        absent = [Result("absent", at=early)]
+        self.account.answers["check"] = absent * 3
+        self.assertEqual(self.book.confirm(self.action()), "too_early")
+        self.assertEqual(self.suspend(at=datetime.now(KST) + timedelta(seconds=1)), ("notify", "state_unreadable"))
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET state = 'unknown', doing = 'block' WHERE action_id = 2")
+        self.assertFalse(self.book.settle(self.action(), 1))
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET doing = 'release'")
+        self.waited()
+        self.account.answers["check"] = [Result("present", at=early)]
+        self.assertFalse(self.book.settle(self.action(), 1))
 
     def test_accepted_release_proves_the_block(self):
         self.account.answers["block"] = [Result("no_answer")]
@@ -1029,17 +1089,20 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(self.read(p, u, want="absent")[0], "present")
 
     def test_first_time_seen(self):
-        p, half, a = Result("present"), Result("present", cleared=False), Result("absent")
-        for answers, first in (([half, half, p], 1), ([half, a, half, p], 2), ([half, a], None), ([a, a], None)):
-            module, times = mock.Mock(), [T0 + timedelta(seconds=n) for n in (1, 2, 3)]
-            module.check.side_effect = list(answers)
-            with (
-                self.subTest(answers=answers), mock.patch.object(blocker.time, "sleep"),
-                mock.patch.object(blocker, "datetime") as clock,
-            ):  # fmt: skip
-                clock.now.return_value.astimezone.side_effect = times
+        def read(n, status, cleared=None):
+            return Result(status, cleared=cleared, at=T0 + timedelta(seconds=n))
+
+        for answers, first in (
+            ([("present", False), ("present", False), ("present",)], 0),
+            ([("present", False), ("absent",), ("present", False), ("present",)], 2),
+            ([("present", False), ("absent",)], None), ([("absent",)] * 2, None),
+        ):  # fmt: skip
+            module = mock.Mock()
+            module.check.side_effect = [read(n, *a) for n, a in enumerate(answers)]
+            with self.subTest(answers=answers), mock.patch.object(blocker.time, "sleep"):
                 got = verify(module, "x", None, "present", len(answers))
-                self.assertEqual(got.seen_at, first and times[first - 1])
+                self.assertEqual(got.seen_at, None if first is None else T0 + timedelta(seconds=first))
+                self.assertEqual(got.at, T0 + timedelta(seconds=len(answers) - 1))
 
 
 if __name__ == "__main__":

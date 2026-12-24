@@ -8,6 +8,7 @@ DB의 시각은 모두 한국 시간이고 길이가 같아 글자로 견주어�
 import json
 import re
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,7 +38,7 @@ MOVES = {
 
 # 해제하지 않은 것으로 되돌릴 때 비우는 칸. 해제가 거절되면 시도하기 전의 값으로 되돌린다
 WHO = ("release_path", "released_by", "release_reason")
-NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", "release_accepted_at", *WHO))
+NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", *WHO))
 
 # 경보가 난 시각. playbook.time_of와 같은 뜻이다
 AT_SQL = "min(coalesce(occurred_at, alerted_at), coalesce(alerted_at, occurred_at))"
@@ -181,9 +182,9 @@ def stamp(t: datetime | None = None) -> str:
     return (t or datetime.now(KST)).astimezone(KST).isoformat(timespec="milliseconds")
 
 
-def just_asked(action: dict, seen_at: datetime | None = None, column: str = "requested_at") -> bool:
-    """실제 상태를 읽은 때(주지 않으면 지금)가 요청한 지 얼마 안 된 때인지. column은 어느 요청인지다."""
-    return (seen_at or datetime.now(KST)) - datetime.fromisoformat(action[column]) < APPLY_WAIT
+def just_asked(action: dict, at: datetime, column: str = "requested_at") -> bool:
+    """실제 상태를 읽은 때(at)가 요청한 지 얼마 안 된 때인지. column은 어느 요청인지다."""
+    return at - datetime.fromisoformat(action[column]) < APPLY_WAIT
 
 
 class Store:
@@ -458,11 +459,14 @@ class Store:
         return self._row("SELECT * FROM actions WHERE action_id = ?", (int(m[1]),)) if m else None
 
     def begin_release(self, ref: str, by: str, reason: str) -> dict | None:
-        """해제를 요청하기 직전에 적고 그 조치를 돌려준다. 걸려 있는 조치(active, unknown)가 아니면 바꾸지 않고 None."""
+        """해제를 요청하기 직전에 적고 그 조치를 돌려준다. 걸려 있는 조치(active, unknown)가 아니면 바꾸지 않고 None.
+
+        앞선 해제에서 풀었다는 답을 이미 받은 조치도 None이다. 지금 걸려 있다면 그 뒤에 다른 사람이 건 것이다.
+        """
         if not by.strip() or not reason.strip():
             raise ValueError("푼 사람과 이유가 있어야 함")
         a = self.get_action(ref)
-        if not a or a["state"] not in ("active", "unknown"):
+        if not a or a["state"] not in ("active", "unknown") or a["release_accepted_at"]:
             return None
         fields = {
             "releasing_at": stamp(), "release_from": a["state"],
@@ -484,18 +488,20 @@ class Store:
             raise ValueError("begin_release가 돌려준 조치가 아님")
         result, fields = found or sent, {}
         if sent.status == "accepted":
-            fields["release_accepted_at"] = stamp()
+            fields["release_accepted_at"] = stamp(sent.at)
         elif sent.status in ("already_absent", "mismatch"):
             # 이 요청으로 바뀐 것이 없으니 푼 사람이 따로 있다. 앞선 해제가 답을 못 받은 것이면 그 사람이고,
             # 아니면 엔진 밖이다. 엔진 밖의 누구인지는 화면 해제 경보가 오면 고친다
             earlier = a["before"]["doing"] == "release"
             fields |= {k: a["before"][k] for k in WHO} if earlier else dict.fromkeys(WHO) | {"release_path": "outside"}
-        accepted = fields.get("release_accepted_at") or a["release_accepted_at"]
-        if result.status == "absent" and not accepted and just_asked(a, result.seen_at):
+        if sent.status == "already_absent" and not just_asked(a, sent.at):
+            result = replace(sent, status="absent")  # 풀려 있다는 확답이다. 뒤의 확인을 못 했어도 닫는다
+        if result.status == "absent" and sent.status != "accepted" and just_asked(a, result.at):
             result = Result("unreadable", error=TOO_EARLY)  # 여기서 닫으면 뒤늦게 걸린 것이 기록 없이 남는다
         if result.status == "absent":
             to, by = "released", a | fields
-            fields["released_at"] = stamp(result.seen_at)
+            # 확인하는 동안에 난 경보를 풀기 전의 것으로 거르지 않도록, 풀었다는 답을 받은 때로 적는다
+            fields["released_at"] = fields.get("release_accepted_at") or stamp(result.seen_at or result.at)
             if by["release_path"] == "outside":
                 text = f"[풀려 있음] {a['released_by']}이(가) 풀기 전에 이미 엔진 밖에서 {{}} 푼 것으로 보입니다."
                 note = action_notice(a, "released_outside", "block", text)

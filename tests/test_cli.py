@@ -208,6 +208,16 @@ class LiveTest(CommandBase):
         self.modules["account"].on = {"user2": None}
         self.assertRegex(self.status("--policy", self.policy), r"user2 +결과 불명 .*30초가 안 돼 아직 모름")
 
+    def test_status_says_when_the_engine_was_first(self):
+        self.put("unknown", "user1", 0, doing="block")
+
+        def engine():
+            self.store.change_state(self.store.get_action("A-1"), "active", confirmed_at=stamp())
+            return Result("present", cleared=True)
+
+        self.modules["account"].answers["check"] = [engine]
+        self.assertRegex(self.status("--policy", self.policy), r"user1 +조치됨 .*읽는 사이에 바뀜")
+
     def test_status_check_finds_what_was_released_outside(self):
         for user in ("user1", "user2", "user3"):
             self.put("active", user)
