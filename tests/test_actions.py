@@ -142,7 +142,7 @@ class ActTest(ActBase):
 
         self.account.answers["lookup"] = [started]
         self.add("102002", "user1", datetime.now(KST))
-        self.assertEqual(self.book.step(), {("again", "state_changed"): 1, ("record", "stale"): 1})
+        self.assertEqual(self.book.step(), {("record", "stale"): 1})
         self.assertEqual((self.rows("actions"), self.log), ([], ["lookup"]))
 
     def test_refused(self):
@@ -476,7 +476,9 @@ class AlreadyTest(ActBase):
         self.assertEqual(self.action()["state"], "releasing")
 
     def test_observe_mode_sends_nothing(self):
-        book = Playbook(self.store, replace(self.policy, mode="observe"))
+        """모듈을 받아도 쓰지 않는다. 대응 모드에서 끝내지 못한 조치도 읽지 않는다."""
+        modules = {"ip": self.ip, "account": self.account}
+        book = Playbook(self.store, replace(self.policy, mode="observe"), modules)
         event = self.add("102050", "user1", self.t + timedelta(seconds=1))
         self.assertEqual(book.handle(event, self.t + timedelta(seconds=1)), ("record", "already"))
         self.store.db.execute("UPDATE actions SET state = 'requested'")

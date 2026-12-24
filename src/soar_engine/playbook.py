@@ -226,8 +226,9 @@ def label(event: dict) -> str:
 
 class Playbook:
     def __init__(self, store: Store, policy: Policy, modules: dict[str, BlockModule] | None = None):
-        """modules는 대상 종류(ip, account)마다 부를 모듈. 관찰 모드에서는 비워 두며, 그러면 밖으로 요청하지 않는다."""
-        self.store, self.policy, self.modules = store, policy, modules or {}
+        """modules는 대상 종류(ip, account)마다 부를 모듈. 관찰 모드에서는 받아도 쓰지 않으므로 밖으로 요청하지 않는다."""
+        self.store, self.policy = store, policy
+        self.modules = (modules or {}) if policy.mode == "respond" else {}
         self.run = store.start_run("첫 실행", only_first=True)
 
     def step(self, stopping: Callable[[], bool] = lambda: False) -> Counter:
@@ -235,7 +236,9 @@ class Playbook:
         done: Counter = Counter()
         self.recover()
         while not stopping() and (event := self.store.next_event()):
-            done[self.handle(event)] += 1
+            result = self.handle(event)
+            if result[0] != "again":
+                done[result] += 1
         return done
 
     def handle(self, event: dict, now: datetime | None = None) -> tuple[str, str]:
