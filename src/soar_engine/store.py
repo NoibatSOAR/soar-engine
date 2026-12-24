@@ -15,6 +15,11 @@ from soar_engine.blocker import Result
 
 KST = timezone(timedelta(hours=9))
 
+# 요청한 지 얼마 안 됐으면 "안 걸려 있음"을 읽어도 끝난 것이 아니다. 메신저는 우리가 기다리기를 그만둔 요청을
+# DB 제한 시간(10초)까지 마저 처리하고, AWS는 바꾼 것이 조금 뒤에 보일 수 있다
+APPLY_WAIT = timedelta(seconds=30)
+TOO_EARLY = f"걸려 있지 않으나 요청한 지 {APPLY_WAIT.seconds}초가 안 돼 아직 모름"
+
 # 실제로 걸려 있거나 걸려 있을 수 있는 상태. 같은 대상에 하나만 있을 수 있다
 OPEN = ("planned", "requested", "active", "unknown", "releasing")
 
@@ -169,6 +174,15 @@ def is_ours(db: Path, empty: bool = False) -> bool:
 def stamp(t: datetime | None = None) -> str:
     """DB에 적는 시각. 주지 않으면 지금."""
     return (t or datetime.now(KST)).astimezone(KST).isoformat(timespec="milliseconds")
+
+
+def just_asked(action: dict) -> bool:
+    return datetime.now(KST) - datetime.fromisoformat(action["requested_at"]) < APPLY_WAIT
+
+
+def was_applied(action: dict) -> bool:
+    """걸어 달라는 요청이 처리된 것을 아는지. 모르면 그 요청이 늦게 처리될 수 있다."""
+    return bool(action["accepted_at"] or action["confirmed_at"])
 
 
 class Store:
@@ -447,18 +461,31 @@ class Store:
             return None
         return a | fields | {"state": "releasing", "revision": a["revision"] + 1, "before": a}
 
-    def finish_release(self, a: dict, result: Result) -> str:
+    def finish_release(self, a: dict, sent: Result, found: Result | None = None) -> str:
         """begin_release가 돌려준 조치에 해제의 결과를 적고 알림을 남긴다. 바뀐 상태를 돌려준다.
 
         1분 넘게 걸려 엔진이 먼저 확정했으면 아무것도 바꾸지 않는다. 그 뒤에 다른 사람이 시작한 해제도 건드리지 않는다.
 
-        result는 verify(…, "absent")의 답이다. 모듈의 release가 refused나 mismatch면 verify 없이 그 답을 넘긴다.
+        sent는 모듈의 release가, found는 그 뒤의 verify(…, "absent")가 돌려준 답이다.
+        sent가 refused나 mismatch면 확인할 것이 없으므로 found를 주지 않는다.
         """
         if a["state"] != "releasing":
             raise ValueError("begin_release가 돌려준 조치가 아님")
-        if result.status == "absent":
+        result = found or sent
+        if result.status == "absent" and sent.status != "accepted" and not was_applied(a) and just_asked(a):
+            result = Result("unreadable", error=TOO_EARLY)  # 여기서 닫으면 뒤늦게 걸린 것이 기록 없이 남는다
+        if result.status == "absent" and sent.status == "already_absent" and a["before"]["doing"] != "release":
+            # 요청하기 전에 이미 풀려 있었으므로 푼 사람이 따로 있다. 누구인지는 화면 해제 경보가 오면 고친다
+            to = "released"
+            fields = {"released_at": stamp(result.seen_at), "release_path": "outside"}
+            fields |= {"released_by": None, "release_reason": None}
+            text = f"[풀려 있음] {a['released_by']}이(가) 풀기 전에 이미 엔진 밖에서 {{}} 푼 것으로 보입니다."
+            note = action_notice(a, "released_outside", "block", text)
+        elif result.status == "absent":
             to, fields = "released", {"released_at": stamp(result.seen_at)}
-            who = f"푼 사람 {a['released_by']}, 이유 {a['release_reason']}"
+            by = a["before"] if sent.status == "already_absent" else a  # 답을 못 받은 앞선 해제가 실제로는 됐던 것이다
+            fields |= {k: by[k] for k in ("release_path", "released_by", "release_reason")}
+            who = f"푼 사람 {by['released_by']}, 이유 {by['release_reason']}"
             note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
         elif result.status == "refused":
             # 앞선 해제도 결과를 모르면 그 해제를 한 사람과 이유가 남아 있어야 한다

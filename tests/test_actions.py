@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest import mock
 
-from soar_engine import blocker, playbook
+from soar_engine import blocker, store
 from soar_engine.blocker import Result, verify
 from soar_engine.playbook import Playbook
 from soar_engine.store import KST, stamp
@@ -70,7 +70,7 @@ class ActBase(Base):
         return self.last("actions")
 
     def finish(self, result):
-        return self.store.finish_release(self.store.get_action("A-1"), result)
+        return self.store.finish_release(self.store.get_action("A-1"), Result("accepted"), result)
 
     def states(self, action_id=1):
         return [t["what"] for t in self.rows("timeline", where=f"action_id = {action_id}")]
@@ -78,7 +78,7 @@ class ActBase(Base):
     def waited(self):
         """요청한 지 오래 지난 것으로 한다."""
         with self.store.db:
-            self.store.db.execute("UPDATE actions SET requested_at = ?", (stamp(datetime.now(KST) - playbook.APPLY_WAIT),))
+            self.store.db.execute("UPDATE actions SET requested_at = ?", (stamp(datetime.now(KST) - store.APPLY_WAIT),))
 
     def suspend(self, user="user1", at=None):
         """지금 난 경보로 계정을 정지한다."""
@@ -305,7 +305,7 @@ class ActTest(ActBase):
         self.assertTrue(self.store.begin_release(ref, "팀원", "test"))
         self.account.release(a["target_value"], a["rule_number"])
         result = verify(self.account, a["target_value"], a["rule_number"], "absent")
-        self.assertEqual(self.store.finish_release(self.store.get_action(ref), result), "released")
+        self.assertEqual(self.store.finish_release(self.store.get_action(ref), Result("accepted"), result), "released")
 
     def test_again_after_release(self):
         self.suspend()
@@ -333,7 +333,8 @@ class AlreadyTest(ActBase):
     def setUp(self):
         super().setUp()
         self.t = datetime.now(KST)
-        self.a = self.put_action("active", "user1", "account", at=self.t)
+        long_ago = stamp(self.t - timedelta(minutes=1))
+        self.a = self.put_action("active", "user1", "account", at=self.t, requested_at=long_ago)
         self.account.on["user1"] = None
 
     def again(self, seconds):
@@ -604,6 +605,15 @@ class AlreadyTest(ActBase):
                     a = self.rows("actions")[0]
                     self.assertEqual((a["released_by"], a["released_at"]), ("admin1", stamp(self.t + timedelta(seconds=5))))
 
+    def test_absent_right_after_asking_is_not_trusted(self):
+        """AWS는 바꾼 것이 늦게 보일 수 있다. 한 번 걸린 것을 봤어도 요청한 지 30초 안에는 "없음"으로 닫지 않는다."""
+        self.account.on.clear()
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET requested_at = ?", (stamp(self.t),))
+        self.assertEqual(self.again(1), ("notify", "state_unreadable"))
+        self.assertIn("30초", self.last("decisions")["detail"])
+        self.assertEqual((self.book.confirm(self.action()), self.action()["state"]), ("too_early", "active"))
+
     def test_release_begins_while_confirming(self):
         def raced():
             self.store.begin_release("A-1", "팀원", "test")
@@ -740,11 +750,11 @@ class ReleaseTest(ActBase):
         """엔진이 먼저 확정한 뒤에 온 답은 버린다. 그사이에 다른 사람이 시작한 해제에 적용하지 않는다."""
         first = self.store.begin_release("A-1", "팀원1", "test")
         self.finish(Result("unreadable"))
-        self.assertEqual(self.store.finish_release(first, Result("absent")), "unknown")
+        self.assertEqual(self.store.finish_release(first, Result("accepted"), Result("absent")), "unknown")
         second = self.store.begin_release("A-1", "팀원2", "test")
         for status in ("absent", "refused", "unreadable"):
             self.assertEqual(self.store.finish_release(first, Result(status)), "releasing")
-        self.assertEqual(self.store.finish_release(second, Result("absent")), "released")
+        self.assertEqual(self.store.finish_release(second, Result("accepted"), Result("absent")), "released")
         self.assertEqual(self.store.finish_release(second, Result("refused")), "released")  # 끝난 것은 바꾸지 않는다
         self.assertEqual(self.store.get_action("A-1")["released_by"], "팀원2")
 
@@ -804,6 +814,61 @@ class ReleaseTest(ActBase):
             with self.subTest(by=by, reason=reason), self.assertRaises(ValueError):
                 self.store.begin_release("A-1", by, reason)
         self.assertEqual(self.store.get_action("A-1")["state"], "active")
+
+    def test_already_released_by_someone(self):
+        """요청하기 전에 이미 풀려 있었으면 명령한 사람이 푼 것이 아니다."""
+        self.suspend()
+        self.waited()  # 요청과 해제가 같은 밀리초에 찍히지 않게 한다
+        released = datetime.now(KST)
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("already_absent"), Result("absent")), "released")
+        now = self.action()
+        self.assertEqual((now["release_path"], now["released_by"], now["release_reason"]), ("outside", None, None))
+        self.assertRegex(self.last("notices")["body"], "팀원.*이미 엔진 밖에서")
+        self.assertEqual(self.judge("102005", "user1", released, actor="admin1"), ("notify", "screen_release"))
+        self.assertEqual((self.action()["released_by"], self.action()["released_at"]), ("admin1", stamp(released)))
+
+    def test_earlier_try_had_worked(self):
+        """답을 못 받은 앞선 해제가 실제로는 됐으면 그 사람이 푼 것이다."""
+        a = self.store.begin_release("A-1", "팀원1", "test")
+        self.store.finish_release(a, Result("no_answer"), Result("unreadable"))
+        a = self.store.begin_release("A-1", "팀원2", "false_positive")
+        self.assertEqual(self.store.finish_release(a, Result("already_absent"), Result("absent")), "released")
+        a = self.store.get_action("A-1")
+        self.assertEqual((a["release_path"], a["released_by"], a["release_reason"]), ("command", "팀원1", "test"))
+        self.assertIn("팀원1", self.last("notices")["body"])
+
+    def test_block_may_still_arrive(self):
+        """정지 요청이 처리됐는지 모르는 채 바로 해제하면, 걸려 있지 않아도 30초가 지나기 전에는 닫지 않는다."""
+        self.account.answers["block"] = [Result("no_answer")]
+        self.suspend()
+        for sent in ("already_absent", "no_answer"):
+            a = self.store.begin_release("A-2", "팀원", "test")
+            self.assertEqual(self.store.finish_release(a, Result(sent), Result("absent")), "unknown")
+            self.assertFalse(self.book.settle(self.action(), 1))
+        self.account.on["user1"] = None  # 정지가 뒤늦게 처리됐다
+        self.assertTrue(self.book.settle(self.action(), 1))
+        self.assertEqual(self.action()["state"], "active")
+
+    def test_block_that_never_arrived(self):
+        self.account.answers["block"] = [Result("no_answer")]
+        self.suspend()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.store.finish_release(a, Result("no_answer"), Result("absent"))
+        self.waited()
+        self.assertTrue(self.book.settle(self.action(), 1))
+        self.assertEqual(self.action()["state"], "released")
+
+    def test_accepted_release_proves_the_block(self):
+        self.account.answers["block"] = [Result("no_answer")]
+        self.suspend()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("accepted"), Result("absent")), "released")
+        self.assertEqual(self.action()["released_by"], "팀원")
+
+    def test_rule_was_replaced(self):
+        a = self.store.begin_release("A-1", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("mismatch")), "unknown")
 
     def test_not_confirmed(self):
         for status in ("mismatch", "present", "unreadable", "accepted"):

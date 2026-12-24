@@ -12,11 +12,12 @@ from pathlib import Path
 
 from soar_engine import policy
 from soar_engine.engine import connect
-from soar_engine.playbook import APPLY_WAIT, RELEASE_WAIT, Playbook, just_asked
-from soar_engine.store import AT_SQL, COLUMNS, KST, OPEN, Store, is_ours, stamp
-
+from soar_engine.playbook import RELEASE_WAIT, Playbook
+from soar_engine.store import APPLY_WAIT, AT_SQL, COLUMNS, KST, OPEN, Store, is_ours, just_asked, stamp
 
 DB_ENV, POLICY_ENV = "SOAR_ENGINE_DB", "SOAR_ENGINE_POLICY"
+
+WAIT = f"요청한 지 {APPLY_WAIT.seconds}초가 안 돼 아직 모름. 잠시 뒤 다시 봐야 함"
 
 STATES = {
     "would_act": "했을 것",
@@ -163,14 +164,14 @@ def _read_back(book: Playbook, a: dict) -> str:
     """실제 상태를 한 번 읽고, 표에 적을 말을 돌려준다."""
     if a["state"] == "active":
         found = book.confirm(a)
-        says = {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음", "changed": "읽는 사이에 바뀜"}
+        says = {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음", "changed": "읽는 사이에 바뀜", "too_early": WAIT}
         return says.get(found, "확인하지 못함")
     before = STATES[a["state"]]
     changed = book.settle(a, 1) and book.store.get_action(f"A-{a['action_id']}")["state"] != "unknown"
     if changed:
         return f"방금 확인함({before}이었음)"
-    if a["doing"] == "block" and just_asked(a):
-        return f"요청한 지 {APPLY_WAIT.total_seconds():.0f}초가 안 돼 아직 모름. 잠시 뒤 다시 봐야 함"
+    if just_asked(a):
+        return WAIT
     return "확인하지 못함"
 
 

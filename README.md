@@ -100,11 +100,13 @@ from soar_engine.engine import connect
 a = store.get_action("A-12")                       # 없으면 None
 module = connect(rules, {a["target_type"]})[a["target_type"]]
 a = store.begin_release("A-12", 푼_사람, 이유)      # 걸려 있는 조치가 아니면 None. 그러면 여기서 끝낸다
-result = module.release(a["target_value"], a["rule_number"])
-if result.status in ("accepted", "already_absent", "no_answer"):
-    result = verify(module, a["target_value"], a["rule_number"], "absent")
-store.finish_release(a, result)                    # 바뀐 상태를 돌려주고 알림을 남긴다
+sent, found = module.release(a["target_value"], a["rule_number"]), None
+if sent.status in ("accepted", "already_absent", "no_answer"):
+    found = verify(module, a["target_value"], a["rule_number"], "absent")
+store.finish_release(a, sent, found)               # 바뀐 상태를 돌려주고 알림을 남긴다
 ```
+
+`already_absent`는 요청하기 전에 이미 풀려 있었다는 뜻이라, 명령한 사람이 아니라 엔진 밖에서 푼 것으로 적습니다.
 
 명령이 도중에 꺼지면 1분 뒤에 엔진이 읽어서 확정합니다. 그 뒤에 늦게 온 결과는 버립니다.
 

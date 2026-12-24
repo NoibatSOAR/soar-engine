@@ -18,15 +18,12 @@ from datetime import datetime, timedelta
 from soar_engine.blocker import BlockModule, Result, call, verify
 from soar_engine.msgacct import NAME
 from soar_engine.policy import NO_ACCOUNT_RULE, Policy
-from soar_engine.store import NOT_RELEASED, StateChanged, Store, action_notice, stamp, unsure_notice
+from soar_engine.store import NOT_RELEASED, TOO_EARLY, StateChanged, Store, action_notice, just_asked, stamp, unsure_notice, was_applied
 
 log = logging.getLogger("soar_engine.playbook")
 
 RELEASE_WAIT = timedelta(seconds=60)  # 해제 명령이 보통 이 안에 끝난다. 넘으면 도중에 꺼진 것으로 본다
 
-# 요청한 지 얼마 안 됐으면 "안 걸려 있음"을 읽어도 끝난 것이 아니다. 메신저는 우리가 기다리기를 그만둔 요청을
-# DB 제한 시간(10초)까지 마저 처리하고, AWS는 바꾼 것이 조금 뒤에 보일 수 있다
-APPLY_WAIT = timedelta(seconds=30)
 
 REASONS = {
     "unknown_rule": "코드가 모르는 룰",
@@ -227,9 +224,6 @@ def _overdue(action: dict) -> bool:
     return datetime.now().astimezone() - _time(action["releasing_at"]) > RELEASE_WAIT
 
 
-def just_asked(action: dict) -> bool:
-    return datetime.now().astimezone() - _time(action["requested_at"]) < APPLY_WAIT
-
 
 def label(event: dict) -> str:
     """알림에 쓰는 대상 이름. 경보에서 온 글자라 줄을 바꾸는 글자와 긴 이름을 그대로 넣지 않는다."""
@@ -339,9 +333,10 @@ class Playbook:
         if found.status == "present":
             self._effect_seen(a, found)
             return replace(v, outcome="notify", reason="still_after", detail=name)
-        if found.status == "absent":
+        if found.status == "absent" and not just_asked(a):
             return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside")
-        return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {found.error or '읽지 못함'}")
+        why = TOO_EARLY if found.status == "absent" else found.error or "읽지 못함"
+        return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {why}")
 
     def recover(self) -> None:
         """도중에 꺼졌거나 DB 오류로 멈춘 조치를 정리한다. 요청을 다시 보내지 않는다."""
@@ -357,13 +352,14 @@ class Playbook:
     def confirm(self, a: dict) -> str:
         """조치됨으로 적힌 조치가 실제로 걸려 있는지 읽는다. 풀려 있으면 기록을 닫고 알린다. 다시 걸지 않는다.
 
-        읽은 답을 돌려준다. 읽는 사이에 해제 명령이 기록을 바꿨으면 changed.
+        읽은 답을 돌려준다. 읽는 사이에 기록이 바뀌었으면 changed, 요청한 지 얼마 안 돼 믿기 어려우면 too_early.
         """
         found = call(self.modules[a["target_type"]].check, a["target_value"], a["rule_number"], broken="unreadable")
+        if found.status == "absent" and just_asked(a):
+            return "too_early"
         if found.status == "absent":
-            if not self._released_outside(a, found):
-                return "changed"
-        if self.store.get_action(f"A-{a['action_id']}")["revision"] != a["revision"] and found.status != "absent":
+            return "absent" if self._released_outside(a, found) else "changed"
+        if self.store.get_action(f"A-{a['action_id']}")["revision"] != a["revision"]:
             return "changed"
         if found.status == "present":
             self._effect_seen(a, found)
@@ -394,7 +390,8 @@ class Playbook:
             found = Result("unreadable", error="관찰 모드라 확인하지 않음")
 
         if state == "releasing":
-            return self.store.finish_release(a, found) != state
+            # 명령이 꺼져 해제 요청의 답은 모른다
+            return self.store.finish_release(a, Result("no_answer"), found) != state
         if doing == "block" and found.status == "present":
             effect = {"effect_at": stamp()} if found.cleared else {}  # 연결은 정지한 뒤에 끊기므로 더 늦을 수 있다
             note = self._active_notice(a, found)
@@ -406,11 +403,12 @@ class Playbook:
             if found.cleared:
                 seen["effect_at"] = a["effect_at"] or at
             return change(a, "active", note, **NOT_RELEASED, **seen)
+        if state == "unknown" and found.status == "absent" and just_asked(a) and not (doing == "release" and was_applied(a)):
+            return False
         if state == "unknown" and doing == "release" and found.status == "absent":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
             return change(a, "released", note, released_at=stamp(found.seen_at))
-        if state == "unknown" and found.status == "absent" and just_asked(a):
-            return False
+
         if state == "unknown" and found.status == "absent" and a["accepted_at"]:
             return self._released_outside(a, found)
         if state == "unknown" and found.status == "absent":
