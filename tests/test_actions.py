@@ -1156,8 +1156,23 @@ class ReleaseTest(ActBase):
         self.assertEqual(self.store.finish_release(a, Result("accepted", at=at), found), "released")
         self.assertEqual(self.store.get_action("A-1")["released_at"], stamp(at))
 
+    def test_already_released_needs_no_check(self):
+        """이미 풀려 있다는 답이면 다시 읽지 않고 바로 닫는다. 그 뒤에 남이 건 정지는 앞선 조치의 것이 아니다."""
+        self.suspend()
+        self.waited()
+        self.account.on.clear()
+        a, sent = self.store.begin_release("A-2", "팀원", "test"), Result("already_absent")
+        self.assertEqual(self.store.finish_release(self.store.release_answered(a, sent), sent), "released")
+        self.account.on["user1"] = None
+        self.book.recover()
+        now = self.action()
+        self.assertEqual((now["state"], now["release_path"], now["released_at"]), ("released", "outside", stamp(sent.at)))
+        self.assertIsNone(self.store.begin_release("A-2", "팀원2", "test"))
+
     def test_already_released_but_too_early_to_trust(self):
         self.suspend()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("already_absent")), "unknown")
         a = self.store.begin_release("A-2", "팀원", "test")
         self.assertEqual(self.store.finish_release(a, Result("already_absent"), Result("unreadable")), "unknown")
 

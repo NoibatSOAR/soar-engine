@@ -495,7 +495,7 @@ class Store:
         1분 넘게 걸려 엔진이 먼저 확정했으면 아무것도 바꾸지 않는다. 그 뒤에 다른 사람이 시작한 해제도 건드리지 않는다.
 
         sent는 모듈의 release가, found는 그 뒤의 verify(…, "absent")가 돌려준 답이다.
-        sent가 refused나 mismatch면 확인할 것이 없으므로 found를 주지 않는다.
+        sent가 already_absent, refused, mismatch면 확인할 것이 없으므로 found를 주지 않는다.
         """
         self.close_release(a, sent, found)
         return self.get_action(f"A-{a['action_id']}")["state"]
