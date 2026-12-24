@@ -177,6 +177,11 @@ class LiveTest(CommandBase):
         self.assertRegex(out, r"A-2 +user2 +조치됨 .*방금 확인함\(결과 불명이었음\)")
         self.assertRegex(out, r"A-3 +user3 +풀림 .*방금 확인함")
 
+    def test_status_says_when_it_is_too_early(self):
+        self.put("unknown", "user1", 0, doing="block")
+        self.assertRegex(self.status("--policy", self.policy), r"결과 불명 .*30초가 안 돼 아직 모름")
+        self.assertEqual(self.states(), ["unknown"])
+
     def test_status_check_finds_what_was_released_outside(self):
         for user in ("user1", "user2", "user3"):
             self.put("active", user)
@@ -245,7 +250,8 @@ class LiveTest(CommandBase):
         db.execute("CREATE TABLE events (alert_id TEXT)")
         db.close()
         text.write_text("메모" * 100, encoding="utf-8")
-        for path in (other, text):
+        (self.dir / "empty.db").touch()
+        for path in (other, text, self.dir / "empty.db"):
             before = path.read_bytes()
             for argv in (("status",), ("run", "start", "x"), ("export", "--to", self.dir)):
                 with self.subTest(path=path.name, argv=argv):

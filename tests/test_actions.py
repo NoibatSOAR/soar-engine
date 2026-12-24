@@ -516,6 +516,9 @@ class AlreadyTest(ActBase):
         a = self.action()
         self.assertEqual((a["state"], a["release_path"], a["released_by"], a["released_at"]),
                          ("released", "screen", "admin1", stamp(t + timedelta(seconds=5))))  # fmt: skip
+        # 누가 풀었는지 이미 아는 조치는 고치지 않는다
+        self.judge("102005", "user1", t + timedelta(seconds=3), now, actor="admin2")
+        self.assertEqual(self.action()["released_by"], "admin1")
         self.assertEqual(self.judge("102050", "user1", t + timedelta(seconds=4), now), ("record", "before_release"))
         self.assertEqual(self.judge("102050", "user1", t + timedelta(seconds=7), now), ("act", "rule"))
 

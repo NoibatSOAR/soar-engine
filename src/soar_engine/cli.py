@@ -12,7 +12,7 @@ from pathlib import Path
 
 from soar_engine import policy
 from soar_engine.engine import connect
-from soar_engine.playbook import RELEASE_WAIT, Playbook
+from soar_engine.playbook import APPLY_WAIT, RELEASE_WAIT, Playbook, just_asked
 from soar_engine.store import AT_SQL, COLUMNS, KST, OPEN, Store, is_ours, stamp
 
 
@@ -167,7 +167,11 @@ def _read_back(book: Playbook, a: dict) -> str:
         return says.get(found, "확인하지 못함")
     before = STATES[a["state"]]
     changed = book.settle(a, 1) and book.store.get_action(f"A-{a['action_id']}")["state"] != "unknown"
-    return f"방금 확인함({before}이었음)" if changed else "확인하지 못함"
+    if changed:
+        return f"방금 확인함({before}이었음)"
+    if a["doing"] == "block" and just_asked(a):
+        return f"요청한 지 {APPLY_WAIT.total_seconds():.0f}초가 안 돼 아직 모름. 잠시 뒤 다시 봐야 함"
+    return "확인하지 못함"
 
 
 def _line(a: dict, now: datetime, warn: timedelta, notes: dict) -> tuple:

@@ -227,7 +227,7 @@ def _overdue(action: dict) -> bool:
     return datetime.now().astimezone() - _time(action["releasing_at"]) > RELEASE_WAIT
 
 
-def _just_asked(action: dict) -> bool:
+def just_asked(action: dict) -> bool:
     return datetime.now().astimezone() - _time(action["requested_at"]) < APPLY_WAIT
 
 
@@ -407,7 +407,7 @@ class Playbook:
         if state == "unknown" and doing == "release" and found.status == "absent":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
             return change(a, "released", note, released_at=stamp(found.seen_at))
-        if state == "unknown" and found.status == "absent" and _just_asked(a):
+        if state == "unknown" and found.status == "absent" and just_asked(a):
             return False
         if state == "unknown" and found.status == "absent" and a["accepted_at"]:
             return self._released_outside(a, found)
