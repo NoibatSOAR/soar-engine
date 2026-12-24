@@ -149,7 +149,7 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
     who = f"푼 사람 {event['actor'] or '모름'}, 주소 {event['src_ip'] or '모름'}"
     if not action:
         return Verdict("record", "screen_release", f"엔진이 정지한 계정이 아님. {who}")
-    if at is None or action["state"] not in ("active", "unknown") or at <= _time(action["requested_at"]):
+    if at is None or action["state"] not in ("active", "unknown", "releasing") or at <= _time(action["requested_at"]):
         return Verdict("record", "screen_release", f"A-{action['action_id']}과 맞지 않음. {who}")
     return Verdict("notify", "screen_release", who, closes="screen", closing=action)
 

@@ -365,6 +365,15 @@ class AlreadyTest(ActBase):
             self.assertEqual(self.judge("102005", "user1", t, actor="admin1"), ("again", "state_changed"))
         self.assertEqual((self.action()["state"], self.rows("decisions")), ("releasing", []))
 
+    def test_screen_release_during_a_command(self):
+        """해제 명령이 도는 중에 화면에서 풀리면 그것으로 닫는다. 명령이 거절돼도 걸려 있는 것으로 돌아가지 않는다."""
+        a = self.store.begin_release("A-1", "팀원", "test")
+        t = self.t + timedelta(seconds=1)
+        self.assertEqual(self.judge("102005", "user1", t, actor="admin1"), ("notify", "screen_release"))
+        self.assertEqual(self.store.finish_release(a, Result("refused", error="429")), "released")
+        a = self.action()
+        self.assertEqual((a["release_path"], a["released_by"], a["error"]), ("screen", "admin1", None))
+
     def test_release_begins_while_confirming(self):
         def raced():
             self.store.begin_release("A-1", "팀원", "test")

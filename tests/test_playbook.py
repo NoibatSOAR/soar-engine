@@ -336,7 +336,7 @@ class StateTest(Base):
 
         with mock.patch.object(self.store, "save_decision", raced):
             done = self.book.step()
-        self.assertEqual(done, {("again", "state_changed"): 1, ("record", "screen_release"): 1})
+        self.assertEqual(done, {("again", "state_changed"): 1, ("notify", "screen_release"): 1})
         self.assertEqual(len(self.rows("decisions")), 1)
 
 
