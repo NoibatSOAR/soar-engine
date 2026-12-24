@@ -88,6 +88,11 @@ class JudgeTest(Base):
         self.assertEqual(self.judge("100001", None, T0), ("notify", "no_target"))
         self.assertEqual(self.judge("100001", IP, T0, request_id=None), ("notify", "no_request_id"))
 
+    def test_one_request_on_both_sides_is_counted_once(self):
+        self.judge("100001", IP, sec(0), request_id="a")
+        self.judge("100002", IP, sec(2), request_id="a")
+        self.assertEqual(self.judge("100001", IP, sec(1), sec(2), request_id="b"), ("record", "below_repeat"))
+
     def test_three_requests_in_five_minutes(self):
         self.assertEqual(self.judge("100001", IP, sec(0)), ("record", "below_repeat"))
         self.assertEqual(self.judge("100002", IP, sec(10)), ("record", "below_repeat"))

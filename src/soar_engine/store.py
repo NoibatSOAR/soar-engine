@@ -209,7 +209,7 @@ class Store:
         같은 요청의 경보가 여럿이면 한 건으로 친다. up_to_seq보다 뒤에 저장한 경보는 보지 않는다.
         가까운 것만 읽으므로 한 주소가 수천 건을 보내도 느려지지 않는다.
         """
-        sides = []
+        sides, seen = [], set()
         for op, order in (("<=", "DESC"), (">", "ASC")):
             rows = self.db.execute(
                 f"SELECT request_id, {_AT_SQL}, alert_id FROM events WHERE kind = 'waf' AND target_value = ?"
@@ -218,10 +218,12 @@ class Store:
             )
             found: dict[str, tuple[str, str]] = {}
             for request_id, when, alert_id in rows:
-                found.setdefault(request_id, (when, alert_id))
+                if request_id not in seen:
+                    found.setdefault(request_id, (when, alert_id))
                 if len(found) == count:
                     break
             rows.close()
+            seen |= found.keys()  # 한 요청의 경보가 at의 앞뒤에 나뉘어 있어도 한 번만 센다
             sides += found.values()
         return sorted(sides)
 
