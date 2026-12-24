@@ -282,6 +282,13 @@ class Store:
         marks = ", ".join("?" * len(states))
         return self._rows(f"SELECT * FROM actions WHERE state IN ({marks}) ORDER BY action_id", states)
 
+    def backlog(self) -> tuple[int, int]:
+        """판단하지 않은 경보 수와 보내지 않은 알림 수."""
+        return self.db.execute(
+            "SELECT (SELECT count(*) FROM events) - (SELECT count(*) FROM decisions),"
+            " (SELECT count(*) FROM notices WHERE sent_at IS NULL)"
+        ).fetchone()
+
     def is_decided(self, alert_id: str) -> bool:
         return self._row("SELECT 1 FROM decisions WHERE alert_id = ?", (alert_id,)) is not None
 

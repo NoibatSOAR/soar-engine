@@ -276,7 +276,7 @@ class Playbook:
                 action_id, "requested", "failed", action_notice(action, "failed", "block", why), error=sent.error
             )
         else:
-            self._settle(action, self.policy.verify_attempts)
+            self.settle(action, self.policy.verify_attempts)
         return v.outcome, v.reason
 
     def _look(self, event: dict) -> Verdict | None:
@@ -286,7 +286,7 @@ class Playbook:
             return None
         name = f"A-{a['action_id']}"
         if a["state"] != "active":
-            return None if self._settle(a, 1) else Verdict("notify", "state_unreadable", name)
+            return None if self.settle(a, 1) else Verdict("notify", "state_unreadable", name)
         module = self.modules[a["target_type"]]
         found = call(module.check, a["target_value"], a["rule_number"], broken="unreadable")
         if found.status == "present":
@@ -304,9 +304,18 @@ class Playbook:
                 if datetime.now().astimezone() - _time(a["releasing_at"]) <= RELEASE_WAIT:
                     continue
             log.warning("끝나지 않은 조치를 확인함: A-%d, %s", a["action_id"], a["state"])
-            self._settle(a, self.policy.verify_attempts)
+            self.settle(a, self.policy.verify_attempts)
 
-    def _settle(self, a: dict, attempts: int) -> bool:
+    def confirm(self, a: dict) -> str:
+        """조치됨으로 적힌 조치가 실제로 걸려 있는지 읽는다. 풀려 있으면 기록을 닫고 알린다. 다시 걸지 않는다."""
+        found = call(self.modules[a["target_type"]].check, a["target_value"], a["rule_number"], broken="unreadable")
+        if found.status == "absent":
+            note = action_notice(a, "released_outside", "block", "[풀려 있음] 엔진 밖에서 {} 푼 것으로 보입니다.")
+            fields = {"released_at": stamp(), "release_path": "outside"}
+            self.store.change_state(a["action_id"], "active", "released", note, **fields)
+        return found.status
+
+    def settle(self, a: dict, attempts: int) -> bool:
         """결과를 모르는 조치를 읽어서 확정한다. 상태가 바뀌었으면 True."""
         state, action_id, change = a["state"], a["action_id"], self.store.change_state
         if state == "planned":
@@ -326,7 +335,8 @@ class Playbook:
         if doing == "block" and found.status == "present":
             at = stamp()
             effect = {"effect_at": at} if found.cleared else {}
-            return change(action_id, state, "active", self._active_notice(a, found), confirmed_at=at, error=None, **effect)
+            note = self._active_notice(a, found)
+            return change(action_id, state, "active", note, confirmed_at=at, error=None, **effect)
         if state == "unknown" and doing == "release" and found.status == "present":
             note = action_notice(a, "release_failed", "release", "[해제 실패] {} 하였으나 아직 걸려 있습니다.")
             return change(action_id, state, "active", note, **NOT_RELEASED)

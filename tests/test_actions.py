@@ -351,7 +351,7 @@ class StoppedTest(ActBase):
     def test_bug_after_request_does_not_stop_the_engine(self):
         for user in ("user1", "user2"):
             self.add("102002", user, datetime.now(KST))
-        with mock.patch.object(self.book, "_settle", side_effect=[KeyError("버그"), True]):
+        with mock.patch.object(self.book, "settle", side_effect=[KeyError("버그"), True]):
             with self.assertLogs("soar_engine.playbook", "ERROR"):
                 self.assertEqual(self.book.step(), {("notify", "error"): 1, ("act", "rule"): 1})
         self.book.step()

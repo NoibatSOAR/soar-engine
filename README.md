@@ -74,7 +74,7 @@ DB에 넣은 다음에 파일을 지웁니다. 도중에 꺼졌다 켜져도 경
 noibatctl replay --from <DB 사본> --out <새 DB> --policy policy.toml --since "2026-01-05 10:00"
 ```
 
-"지금"을 경보가 난 시각으로 두고 관찰 모드로 처음부터 판단합니다. 원본은 읽기만 하고, 결과는 새 파일에 씁니다. 정책 값을 바꿔 여러 번 돌려 볼 수 있습니다. 엔진이 쓰고 있는 DB는 받지 않으므로 `VACUUM INTO`로 만든 사본을 씁니다.
+"지금"을 경보가 난 시각으로 두고 관찰 모드로 처음부터 판단합니다. 원본은 읽기만 하고, 결과는 새 파일에 씁니다. 정책 값을 바꿔 여러 번 돌려 볼 수 있습니다. 엔진이 쓰고 있는 DB는 받지 않으므로 `noibatctl export`로 만든 사본을 씁니다.
 
 ## 조치
 
@@ -94,6 +94,9 @@ noibatctl replay --from <DB 사본> --out <새 DB> --policy policy.toml --since 
 IP와 계정 모듈은 `src/soar_engine/blocker.py`의 `BlockModule`과 같은 모양입니다. 해제 명령은 이 순서로 부릅니다.
 
 ```python
+from soar_engine.blocker import verify
+from soar_engine.engine import connect
+
 a = store.get_action("A-12")                       # 없으면 None
 store.begin_release("A-12", 푼_사람, 이유)          # 걸려 있는 조치가 아니면 False. 그러면 여기서 끝낸다
 module = connect(rules, {a["target_type"]})[a["target_type"]]
@@ -104,6 +107,20 @@ store.finish_release("A-12", result)                # 바뀐 상태를 돌려주
 ```
 
 명령이 도중에 꺼지면 1분 뒤에 엔진이 읽어서 확정합니다.
+
+## noibatctl
+
+엔진을 돌리는 계정으로, `sudo` 없이 씁니다. DB와 정책 파일은 옵션이나 환경 변수 `SOAR_ENGINE_DB`, `SOAR_ENGINE_POLICY`로 알려 줍니다.
+
+| 명령 | 하는 일 |
+|---|---|
+| `noibatctl status` | 걸려 있는 조치를 보여 줍니다. 결과 불명인 조치는 실제 상태를 한 번 읽어 확정합니다. `--all`은 끝난 조치도 보여 줍니다 |
+| `noibatctl status --check` | 조치됨도 모두 실제 상태와 대조합니다. 엔진 밖에서 풀렸으면 기록을 닫고 알림을 남깁니다. 다시 걸지 않습니다 |
+| `noibatctl run start "2차 테스트"` | 새 테스트 실행을 시작합니다. 이보다 먼저 난 경보로는 조치하지 않습니다 |
+| `noibatctl export --to <폴더>` | 엔진을 끄지 않고 DB를 `engine-날짜-시각.db`로 내보내고 `.sha256`에 해시를 적습니다 |
+| `noibatctl replay` | 저장된 경보를 다시 판단합니다(위의 "저장된 경보를 다시 판단하기") |
+
+실제 상태를 읽으면 메신저 서버의 로그에 조회가 한 줄씩 남습니다. 관찰 모드의 정책이거나 정책 파일을 주지 않으면 읽지 않습니다.
 
 ## 테스트
 

@@ -1,23 +1,39 @@
 import contextlib
 import hashlib
 import io
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 from soar_engine import cli
+from soar_engine.blocker import Result
 from soar_engine.store import COLUMNS, KST, Store, stamp
+from tests.test_actions import Fake
+from tests.test_policy import RESPOND
 
 EXAMPLE = Path(__file__).parents[1] / "policy.example.toml"
 T0 = datetime(2026, 1, 5, 10, 0, tzinfo=KST)
 
 
-class ReplayTest(unittest.TestCase):
+class CommandBase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
+
+    def ctl(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main([str(a) for a in argv])
+        return code, out.getvalue(), err.getvalue()
+
+
+class ReplayTest(CommandBase):
+    def setUp(self):
+        super().setUp()
         self.live, self.source, self.out = (self.dir / n for n in ("engine.db", "copy.db", "out.db"))
         store = Store(self.live)
         for i, (rule, kind, target, at) in enumerate([
@@ -32,12 +48,6 @@ class ReplayTest(unittest.TestCase):
             })  # fmt: skip
         store.db.execute(f"VACUUM INTO '{self.source.as_posix()}'")
         self.addCleanup(store.close)
-
-    def ctl(self, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli.main([str(a) for a in argv])
-        return code, out.getvalue(), err.getvalue()
 
     def replay(self, *more, source=None, out=None):
         base = ("replay", "--from", source or self.source, "--out", out or self.out, "--policy", EXAMPLE)
@@ -84,6 +94,130 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.replay(source=bad, out=self.dir / "new.db")[0], 1)
         self.assertFalse((self.dir / "new.db").exists())
         self.assertEqual(self.ctl("replay", "--from", self.source, "--out", self.out, "--policy", bad)[0], 2)
+
+
+class LiveTest(CommandBase):
+    """엔진이 켜져 있는 DB를 보는 명령."""
+
+    def setUp(self):
+        super().setUp()
+        self.db = self.dir / "engine.db"
+        self.store = Store(self.db)
+        self.addCleanup(self.store.close)
+        self.store.start_run("1차")
+        self.log = []
+        self.modules = {"ip": Fake(self.log, True), "account": Fake(self.log, False)}
+        self.policy = self.dir / "policy.toml"
+        text = EXAMPLE.read_text(encoding="utf-8")
+        for old, new in RESPOND.items():
+            text = text.replace(old, new)
+        self.policy.write_text(text, encoding="utf-8")
+
+    def put(self, state, target, minutes=1, **fields):
+        at = stamp(datetime.now(KST) - timedelta(minutes=minutes))
+        with self.store.db:
+            return self.store._insert("actions", {
+                "run_id": 1, "target_type": "account", "target_value": target, "state": state, "alert_ids": "[]",
+                "requested_by": "engine", "planned_at": at, "requested_at": at, "confirmed_at": at,
+            } | fields)  # fmt: skip
+
+    def status(self, *more):
+        with mock.patch.object(cli, "connect", lambda rules, kinds: {k: self.modules[k] for k in kinds}):
+            code, out, err = self.ctl("status", "--db", self.db, *more)
+        self.assertEqual((code, err), (0, ""))
+        return out
+
+    def states(self):
+        return [a["state"] for a in self.store.actions_in(*cli.STATES)]
+
+    def test_status_shows_open_actions(self):
+        self.assertIn("걸려 있는 조치 없음", self.status())
+        self.put("active", "user1", 41)
+        self.put("active", "8.8.8.8", 12, target_type="ip", rule_number=20)
+        self.put("failed", "user2", error="429")
+        self.put("would_act", "user3")
+        out = self.status()
+        self.assertRegex(out, r"A-1 +user1 +조치됨 +- +41분 +30분 넘게 풀리지 않음")
+        self.assertRegex(out, r"A-2 +8\.8\.8\.8 +조치됨 +20 +12분\n")
+        self.assertNotIn("user2", out)
+        everything = self.status("--all")
+        self.assertRegex(everything, r"A-3 +user2 +실패 +- +- +429")
+        self.assertRegex(everything, r"A-4 +user3 +했을 것")
+
+    def test_status_reads_only_what_is_unsure(self):
+        self.put("active", "user1")
+        self.put("unknown", "user2", doing="block")
+        self.put("unknown", "user3", doing="release")
+        self.put("releasing", "user4", releasing_at=stamp())
+        self.modules["account"].on = {"user2": None}
+        out = self.status("--policy", self.policy)
+        self.assertEqual(self.log, ["check", "check"])
+        self.assertEqual(self.states(), ["active", "active", "released", "releasing"])
+        self.assertRegex(out, r"A-2 +user2 +조치됨 .*방금 확인함\(결과 불명이었음\)")
+        self.assertRegex(out, r"A-3 +user3 +풀림 .*방금 확인함")
+
+    def test_status_check_finds_what_was_released_outside(self):
+        for user in ("user1", "user2", "user3"):
+            self.put("active", user)
+        self.modules["account"].on = {"user1": None}
+        self.modules["account"].answers["check"] = [Result("unreadable")]
+        out = self.status("--policy", self.policy, "--check")
+        self.assertEqual(self.states(), ["active", "released", "released"])
+        self.assertRegex(out, r"A-1 .*확인하지 못함")
+        self.assertRegex(out, r"A-2 +user2 +풀림 .*엔진 밖에서 풀려 있음")
+        self.assertEqual(len(self.store._rows("SELECT * FROM notices WHERE reason = 'released_outside'")), 2)
+        self.assertNotIn("block", self.log)
+
+    def test_status_sends_nothing_in_observe_mode(self):
+        self.put("unknown", "user1", doing="block")
+        for more in ((), ("--policy", EXAMPLE, "--check")):
+            self.assertIn("확인하지 않음", self.status(*more))
+        self.assertEqual((self.log, self.states()), ([], ["unknown"]))
+
+    def test_run_start(self):
+        self.put("active", "user1")
+        code, out, _ = self.ctl("run", "start", "2차 테스트", "--db", self.db)
+        self.assertEqual((code, self.store.current_run()["name"]), (0, "2차 테스트"))
+        self.assertIn("풀지 않은 조치 1건", out)
+        self.assertEqual(self.ctl("run", "start", " ", "--db", self.db)[0], 1)
+
+    def test_export_while_engine_is_running(self):
+        for i in range(3):
+            row = {"alert_id": f"1.{i}", "rule_id": "1", "kind": "unknown", "received_at": stamp()}
+            self.store.add_event(dict.fromkeys(COLUMNS) | row | {"file_name": "x", "raw": b"{}"})
+        out = self.dir / "out"
+        out.mkdir()
+        code, text, err = self.ctl("export", "--db", self.db, "--to", out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("경보 3건", text)
+        copy, digest = sorted(out.iterdir())
+        self.assertRegex(copy.name, r"^engine-\d{8}-\d{4}\.db$")
+        value = hashlib.sha256(copy.read_bytes()).hexdigest()
+        self.assertEqual(digest.read_text(encoding="utf-8"), f"{value}  {copy.name}\n")
+        self.assertIn(value, text)
+        # 내보낸 사본은 바로 replay에 쓸 수 있다
+        code, text, _ = self.ctl("replay", "--from", copy, "--out", self.dir / "r.db", "--policy", EXAMPLE)
+        self.assertEqual(code, 0)
+        self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), value)
+        fixed = mock.Mock(wraps=datetime, now=lambda tz: datetime.strptime(copy.name[7:20], "%Y%m%d-%H%M"))
+        with mock.patch.object(cli, "datetime", fixed):
+            self.assertIn("이미 있는 파일", self.ctl("export", "--db", self.db, "--to", out)[2])
+        self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), value)
+
+    def test_missing_db_is_not_created(self):
+        none = self.dir / "none.db"
+        for argv in (("status",), ("run", "start", "x"), ("export", "--to", self.dir)):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.ctl(*argv, "--db", none)[0], 1)
+                with mock.patch.dict(os.environ):
+                    os.environ.pop(cli.DB_ENV, None)
+                    self.assertIn(cli.DB_ENV, self.ctl(*argv)[2])
+        self.assertFalse(none.exists())
+        self.assertEqual(self.ctl("export", "--db", self.db, "--to", self.dir / "no-folder")[0], 1)
+
+    def test_other_account_is_refused(self):
+        with mock.patch.object(os, "geteuid", lambda: -1, create=True):
+            self.assertIn("다른 계정", self.ctl("status", "--db", self.db)[2])
 
 
 if __name__ == "__main__":
