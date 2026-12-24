@@ -149,7 +149,7 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
     action = facts.open
     who = f"푼 사람 {event['actor'] or '모름'}, 주소 {event['src_ip'] or '모름'}"
     if not action:
-        return Verdict("record", "screen_release", f"엔진이 정지한 계정이 아님. {who}")
+        return Verdict("record", "screen_release", f"걸려 있는 엔진의 조치가 없음. {who}")
     if at is None or action["state"] not in ("active", "unknown", "releasing") or at <= _time(action["requested_at"]):
         return Verdict("record", "screen_release", f"A-{action['action_id']}과 맞지 않음. {who}")
     return Verdict("notify", "screen_release", who, closes="screen", closing=action)
@@ -287,6 +287,8 @@ class Playbook:
             why = f"[실패] {{}} 하지 못했습니다. {sent.error or '거절됨'}"
             self.store.change_state(action, "failed", action_notice(action, "failed", "block", why), error=sent.error)
         else:
+            if sent.status == "accepted":  # 확인하지 못한 채 풀려도 걸었던 것은 사실이라 상한에 세야 한다
+                action = self.store.set_time(action, "accepted_at")
             self.settle(action, self.policy.verify_attempts)
         return v.outcome, v.reason
 
@@ -328,11 +330,13 @@ class Playbook:
         """
         found = call(self.modules[a["target_type"]].check, a["target_value"], a["rule_number"], broken="unreadable")
         if found.status == "absent":
-            note = action_notice(a, "released_outside", "block", "[풀려 있음] 엔진 밖에서 {} 푼 것으로 보입니다.")
-            fields = {"released_at": stamp(), "release_path": "outside"}
-            if not self.store.change_state(a, "released", note, **fields):
+            if not self._released_outside(a, found):
                 return "changed"
         return found.status
+
+    def _released_outside(self, a: dict, found: Result) -> bool:
+        note = action_notice(a, "released_outside", "block", "[풀려 있음] 엔진 밖에서 {} 푼 것으로 보입니다.")
+        return self.store.change_state(a, "released", note, released_at=stamp(found.seen_at), release_path="outside")
 
     def settle(self, a: dict, attempts: int) -> bool:
         """결과를 모르는 조치를 읽어서 확정한다. 상태가 바뀌었으면 True."""
@@ -365,6 +369,8 @@ class Playbook:
         if state == "unknown" and doing == "release" and found.status == "absent":
             note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
             return change(a, "released", note, released_at=stamp(found.seen_at))
+        if state == "unknown" and found.status == "absent" and a["accepted_at"]:
+            return self._released_outside(a, found)
         if state == "unknown" and found.status == "absent":
             note = action_notice(a, "failed", "block", "[실패] {} 하였으나 걸려 있지 않습니다.")
             return change(a, "failed", note)

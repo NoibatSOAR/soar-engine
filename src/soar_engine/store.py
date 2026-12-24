@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS actions (
     first_alert_at TEXT,                              -- 조건을 채운 경보 가운데 가장 먼저 난 시각
     planned_at     TEXT NOT NULL,
     requested_at   TEXT,
+    accepted_at    TEXT,                              -- 모듈이 걸었다고 답한 시각. 답을 못 받았으면 NULL
     confirmed_at   TEXT,                              -- 다시 읽어 걸린 것을 확인한 시각
     effect_at      TEXT,                              -- 연결이 모두 끊긴 것까지 확인한 시각. IP는 볼 수 없어 NULL
     releasing_at   TEXT,
@@ -343,6 +344,15 @@ class Store:
             if moved and notice:
                 self._insert("notices", notice)
         return moved
+
+    def set_time(self, a: dict, column: str) -> dict:
+        """상태는 그대로 두고 시각 하나만 적는다. 이미 적혀 있으면 두고, 지금의 조치를 돌려준다."""
+        with self.db:
+            self.db.execute(
+                f"UPDATE actions SET {column} = ? WHERE action_id = ? AND revision = ? AND {column} IS NULL",
+                (stamp(), a["action_id"], a["revision"]),
+            )
+        return self.get_action(f"A-{a['action_id']}")
 
     def add_notice(self, notice: dict) -> None:
         with self.db:

@@ -161,6 +161,25 @@ class ActTest(ActBase):
         self.assertEqual((self.log, self.store.suspended_in(1, False)), (["lookup", "block"], set()))
         self.assertIsNone(self.store.begin_release("A-1", "팀원", "test"))
 
+    def test_accepted_but_released_before_it_was_seen(self):
+        """걸었다는 답을 받았으면, 확인하지 못한 사이에 풀렸어도 실패가 아니다. 계정 상한에 센다."""
+        self.account.answers["check"] = [Result("unreadable", error="503 busy")] * 5
+        self.suspend()
+        self.assertEqual(self.action()["state"], "unknown")
+        self.account.on.clear()
+        self.assertTrue(self.book.settle(self.action(), 1))
+        a = self.action()
+        self.assertEqual((a["state"], a["release_path"], self.last("notices")["reason"]),
+                         ("released", "outside", "released_outside"))  # fmt: skip
+        self.assertEqual(self.store.suspended_in(1, False), {"user1"})
+
+    def test_no_answer_and_not_there_is_a_failure(self):
+        self.account.answers["block"] = [Result("no_answer")]
+        self.suspend()
+        self.assertTrue(self.book.settle(self.action(), 1))
+        self.assertEqual((self.action()["state"], self.action()["accepted_at"]), ("failed", None))
+        self.assertEqual(self.store.suspended_in(1, False), set())
+
     def test_no_answer_is_read_not_sent_again(self):
         def lost():  # 정지는 됐는데 응답을 받지 못했다
             self.account.on["user1"] = None
