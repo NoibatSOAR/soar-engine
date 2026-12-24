@@ -82,6 +82,11 @@ def _host(v: object) -> str | None:
     # 끝에 붙은 공백처럼 눈에 띄지 않는 글자는 켜진 뒤 첫 조회에서야 오류가 된다
     part = r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     good = isinstance(v, str) and (not v or re.fullmatch(rf"{part}(\.{part})*", v))
+    if good and v and re.fullmatch(r"[0-9.]+", v):
+        try:
+            ipaddress.IPv4Address(v)
+        except ValueError:
+            good = False
     return None if good else "서버 이름이나 IPv4 주소여야 함"
 
 
