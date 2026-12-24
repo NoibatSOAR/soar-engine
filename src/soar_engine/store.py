@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS actions (
     target_type    TEXT NOT NULL,
     target_value   TEXT NOT NULL,
     state          TEXT NOT NULL,
-    revision       INTEGER NOT NULL DEFAULT 0,        -- 상태가 바뀐 횟수
+    revision       INTEGER NOT NULL DEFAULT 0,        -- 상태나 확인한 시각이 바뀐 횟수
     rule_number    INTEGER,                           -- 네트워크 ACL 규칙 번호. 계정이면 NULL
     before_state   TEXT,                              -- 조치하기 전에 읽은 상태
     alert_ids      TEXT NOT NULL,                     -- 조건을 채운 경보들 (JSON)
@@ -433,10 +433,13 @@ class Store:
         return moved
 
     def set_time(self, a: dict, column: str) -> dict:
-        """상태는 그대로 두고 시각 하나만 적는다. 이미 적혀 있으면 두고, 지금의 조치를 돌려준다."""
+        """상태는 그대로 두고 시각 하나만 적는다. 이미 적혀 있으면 두고, 지금의 조치를 돌려준다.
+
+        판단에 쓰는 시각이라 revision도 올린다. 앞서 읽은 기록으로 하던 판단은 다시 하게 된다.
+        """
         with self.db:
             self.db.execute(
-                f"UPDATE actions SET {column} = ? WHERE action_id = ? AND revision = ? AND {column} IS NULL",
+                f"UPDATE actions SET {column} = ?, revision = revision + 1 WHERE action_id = ? AND revision = ? AND {column} IS NULL",
                 (stamp(), a["action_id"], a["revision"]),
             )
         return self.get_action(f"A-{a['action_id']}")

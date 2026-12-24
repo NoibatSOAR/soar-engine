@@ -338,7 +338,7 @@ class AlreadyTest(ActBase):
         super().setUp()
         self.t = datetime.now(KST)
         long_ago = stamp(self.t - timedelta(minutes=1))
-        self.a = self.put_action("active", "user1", "account", at=self.t, requested_at=long_ago)
+        self.a = self.put_action("active", "user1", "account", at=self.t, requested_at=long_ago, effect_at=stamp(self.t))
         self.account.on["user1"] = None
 
     def again(self, seconds):
@@ -352,6 +352,15 @@ class AlreadyTest(ActBase):
     def test_still_after(self):
         self.assertEqual(self.again(1), ("notify", "still_after"))
         self.assertEqual(self.log, ["check"])
+
+    def test_alert_before_the_effect_was_seen(self):
+        """연결이 끊긴 것을 이 경보 때문에 읽어서 처음 봤으면, 그 전에 난 경보는 "조치한 뒤에도"가 아니다."""
+        with self.store.db:
+            self.store.db.execute(
+                "UPDATE actions SET effect_at = NULL, confirmed_at = ?", (stamp(self.t - timedelta(seconds=2)),)
+            )
+        self.assertEqual(self.again(-1), ("record", "already"))
+        self.assertEqual((self.log, self.action()["state"]), (["check"], "active"))
 
     def test_evidence_of_what_came_after(self):
         """조치한 뒤에도 이어진 공격은 그 요청들을 모두 근거로 남긴다."""
@@ -634,6 +643,13 @@ class AlreadyTest(ActBase):
         self.assertEqual(self.again(1), ("notify", "state_unreadable"))
         self.assertIn("30초", self.last("decisions")["detail"])
         self.assertEqual((self.book.confirm(self.action()), self.action()["state"]), ("too_early", "active"))
+
+        def released():
+            self.store.finish_release(self.store.begin_release("A-1", "팀원", "test"), Result("accepted"), Result("absent"))
+            return Result("absent")
+
+        self.account.answers["check"] = [released]
+        self.assertEqual(self.book.confirm(self.action()), "changed")
 
     def test_release_begins_while_confirming(self):
         def raced():
