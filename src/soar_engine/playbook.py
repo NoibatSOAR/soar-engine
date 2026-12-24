@@ -158,7 +158,7 @@ def _screen_release(event: dict, facts: Facts, at: datetime | None) -> Verdict:
 def _burst(facts: Facts, at: datetime, window: timedelta, count: int) -> list[tuple[str, str, str]]:
     """at의 요청을 끼고 window 안에 이어진 서로 다른 요청들. count건이 되면 그 count건, 안 되면 가장 많은 것.
 
-    한 요청의 경보가 여럿이면 at에서 가까운 것 하나로 친다. 테스트 실행 전과 풀기 전의 요청은 세지 않는다.
+    한 요청의 경보가 여럿이면 하나로 친다. 테스트 실행 전과 풀기 전의 요청은 세지 않는다.
     """
     since = max(facts.run_start, facts.released_at or facts.run_start)
     near = [(t, r) for r in facts.requests if (t := _time(r[0])) >= since]
@@ -175,9 +175,9 @@ def _burst(facts: Facts, at: datetime, window: timedelta, count: int) -> list[tu
             if t >= at and most < len(seen) <= count:
                 best, most = near[i : j + 1], len(seen)
     picked: dict[str, tuple[str, str, str]] = {}
-    for _, r in sorted(best, key=lambda x: abs(x[0] - at)):
+    for _, r in best:
         picked.setdefault(r[2], r)
-    return sorted(picked.values())
+    return list(picked.values())
 
 
 def _bad_target(event: dict) -> str:

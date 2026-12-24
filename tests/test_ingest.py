@@ -242,6 +242,10 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.ingestor.poll(), Counts(bad=1))
         self.assertEqual((self.files(), self.files("error")), ([], ["a.json"]))
         self.assertEqual(len(self.store._rows("SELECT 1 FROM notices")), 1)
+        self.put(b"{", "a.json")  # 이름과 내용이 같아도 다른 때 놓인 파일은 따로 알린다
+        os.utime(self.inbox / "a.json", (0, 0))
+        self.assertEqual(self.ingestor.poll(), Counts(bad=1))
+        self.assertEqual(len(self.store._rows("SELECT 1 FROM notices")), 2)
 
     def test_notice_is_one_line(self):
         self.put(load("102002"), "a.json")
