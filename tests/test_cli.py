@@ -213,6 +213,34 @@ class LiveTest(CommandBase):
             self.assertIn("이미 있는 파일", self.ctl("export", "--db", self.db, "--to", out)[2])
         self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), value)
 
+    def test_failed_export_leaves_nothing_and_touches_only_its_own(self):
+        out = self.dir / "out"
+        out.mkdir()
+        with mock.patch.object(cli.hashlib, "sha256", side_effect=OSError("디스크")):
+            self.assertEqual(self.ctl("export", "--db", self.db, "--to", out)[0], 1)
+        self.assertEqual(list(out.iterdir()), [])
+        fixed = mock.Mock(wraps=datetime, now=lambda tz: T0)
+        for name in ("engine-20260105-1000.db", "engine-20260105-1000.db.sha256"):  # 다른 사람이 만들고 있는 파일
+            with self.subTest(name=name), mock.patch.object(cli, "datetime", fixed):
+                (out / name).write_bytes(b"theirs")
+                self.assertIn("이미 있는 파일", self.ctl("export", "--db", self.db, "--to", out)[2])
+                self.assertEqual([(p.name, p.read_bytes()) for p in out.iterdir()], [(name, b"theirs")])
+                (out / name).unlink()
+
+    def test_wrong_db_is_not_changed(self):
+        other, text = self.dir / "other.db", self.dir / "note.db"
+        db = sqlite3.connect(other)
+        db.execute("CREATE TABLE events (alert_id TEXT)")
+        db.close()
+        text.write_text("메모" * 100, encoding="utf-8")
+        for path in (other, text):
+            before = path.read_bytes()
+            for argv in (("status",), ("run", "start", "x"), ("export", "--to", self.dir)):
+                with self.subTest(path=path.name, argv=argv):
+                    self.assertEqual(self.ctl(*argv, "--db", path)[0], 1)
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(self.dir.glob("*.sha256")), [])
+
     def test_missing_db_is_not_created(self):
         none = self.dir / "none.db"
         for argv in (("status",), ("run", "start", "x"), ("export", "--to", self.dir)):

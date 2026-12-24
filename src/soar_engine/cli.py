@@ -110,6 +110,13 @@ def open_store(db: Path | None) -> Store:
     if hasattr(os, "geteuid") and db.stat().st_uid != os.geteuid():
         # root로 열면 DB 옆의 파일이 root 것이 되어 엔진이 쓰지 못할 수 있다
         raise Failed("DB의 주인과 다른 계정임. 엔진을 돌리는 계정으로, sudo 없이 실행해야 함")
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:  # Store가 테이블을 만들기 전에 본다. 경로를 잘못 주면 남의 DB를 고치게 된다
+        ours = {r[1] for r in con.execute("PRAGMA table_info(events)")} >= set(COLUMNS)
+    finally:
+        con.close()
+    if not ours:
+        raise Failed(f"엔진의 DB가 아님: {db}")
     return Store(db)
 
 
@@ -193,7 +200,12 @@ def _export(args: argparse.Namespace) -> None:
     open_store(args.db).close()
     out = args.to / f"engine-{datetime.now(KST):%Y%m%d-%H%M}.db"
     digest = out.with_name(out.name + ".sha256")
-    if out.exists() or digest.exists():
+    try:
+        digest.open("x").close()  # 같은 분에 두 명이 내보내면 이 파일을 먼저 만든 쪽만 계속한다
+    except FileExistsError:
+        raise Failed(f"이미 있는 파일에는 쓰지 않음: {out}") from None
+    if out.exists():
+        digest.unlink()
         raise Failed(f"이미 있는 파일에는 쓰지 않음: {out}")
     try:
         con = sqlite3.connect(args.db, timeout=5)
@@ -213,6 +225,7 @@ def _export(args: argparse.Namespace) -> None:
         digest.write_text(f"{value}  {out.name}\n", encoding="utf-8", newline="\n")
     except BaseException:
         _remove(out)
+        digest.unlink()
         raise
     print(f"{out}\n경보 {counts[0]}건, 판단 {counts[1]}건, 조치 {counts[2]}건\nSHA-256 {value}")
 
