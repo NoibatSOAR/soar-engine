@@ -152,6 +152,14 @@ class ActTest(ActBase):
         self.assertEqual(self.suspend(), ("act", "rule"))  # 바뀐 것이 없으므로 다음 경보로 다시 한다
         self.assertEqual(self.action()["state"], "active")
 
+    def test_someone_else_was_first(self):
+        """조회와 정지 사이에 사람이 먼저 정지했으면 엔진의 조치로 적지 않는다. 상한에도 세지 않는다."""
+        self.account.answers["block"] = [Result("already_present")]
+        self.assertEqual(self.suspend(), ("act", "rule"))
+        self.assertEqual((self.action()["state"], self.last("notices")["reason"]), ("failed", "already_outside"))
+        self.assertEqual((self.log, self.store.suspended_in(1, False)), (["lookup", "block"], set()))
+        self.assertIsNone(self.store.begin_release("A-1", "팀원", "test"))
+
     def test_no_answer_is_read_not_sent_again(self):
         def lost():  # 정지는 됐는데 응답을 받지 못했다
             self.account.on["user1"] = None

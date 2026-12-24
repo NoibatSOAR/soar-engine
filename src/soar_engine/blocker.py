@@ -19,7 +19,7 @@ class Result:
 
     lookup:  blocked, not_blocked, unreadable
              IP만 no_free_number, 계정만 protected(정지하지 않는 계정)와 no_account(없거나 승인 전인 계정)
-    block:   accepted, refused, no_answer
+    block:   accepted, already_present(요청하기 전에 남이 이미 걸어 둠), refused, no_answer
     check:   present, absent, unreadable
     release: accepted, already_absent, mismatch, refused, no_answer
     """

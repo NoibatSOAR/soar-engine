@@ -90,7 +90,8 @@ class MessengerAccounts:
         except _NoAnswer as e:
             return Result("no_answer", error=str(e))
         if status == 200:
-            return Result("already_absent" if to == "active" and body.get("changed") is False else "accepted")
+            same = "already_absent" if to == "active" else "already_present"
+            return Result(same if body.get("changed") is False else "accepted")
         refused = status in REFUSED or (status == 503 and body.get("error") in REFUSED_503)
         return Result("refused" if refused else "no_answer", error=error)
 

@@ -113,7 +113,7 @@ class MsgacctTest(unittest.TestCase):
 
     def test_change(self):
         self.assertEqual(self.ask("block", 200, {"changed": True}).status, "accepted")
-        self.assertEqual(self.ask("block", 200, {"changed": False}).status, "accepted")
+        self.assertEqual(self.ask("block", 200, {"changed": False}).status, "already_present")
         self.assertEqual(self.ask("release", 200, {"changed": True}).status, "accepted")
         self.assertEqual(self.ask("release", 200, {"changed": False}).status, "already_absent")
 

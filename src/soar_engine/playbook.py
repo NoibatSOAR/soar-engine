@@ -278,7 +278,11 @@ class Playbook:
         self.store.change_state(self.store.get_action(ref), "requested", requested_at=stamp())
         sent = call(module.block, target, found.free_number, broken="no_answer")
         action = self.store.get_action(ref)
-        if sent.status == "refused":
+        if sent.status == "already_present":  # 조회한 뒤에 사람이 먼저 걸었다. 엔진의 조치로 적으면 그 사람의 것을 풀게 된다
+            why = "[이미 조치됨] {} 하려 했으나 그 사이에 엔진 밖에서 먼저 조치했습니다."
+            error = "그 사이에 엔진 밖에서 조치됨"
+            self.store.change_state(action, "failed", action_notice(action, "already_outside", "block", why), error=error)
+        elif sent.status == "refused":
             why = f"[실패] {{}} 하지 못했습니다. {sent.error or '거절됨'}"
             self.store.change_state(action, "failed", action_notice(action, "failed", "block", why), error=sent.error)
         else:
