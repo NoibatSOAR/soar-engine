@@ -117,11 +117,11 @@ def _status(args: argparse.Namespace) -> None:
     rules = policy.load(args.policy) if args.policy else None
     store = open_store(args.db)
     try:
-        now, notes = datetime.now(KST), {}
+        notes = {}
         waiting = [
             a
             for a in store.actions_in("unknown", "releasing", *(["active"] if args.check else []))
-            if a["state"] != "releasing" or now - _when(a["releasing_at"]) > RELEASE_WAIT
+            if a["state"] != "releasing" or datetime.now(KST) - _when(a["releasing_at"]) > RELEASE_WAIT
         ]
         if waiting and rules and rules.mode == "respond":
             book = Playbook(store, rules, connect(rules, {a["target_type"] for a in waiting}))
@@ -141,6 +141,7 @@ def _status(args: argparse.Namespace) -> None:
             print("걸려 있는 조치 없음")
             return
         warn = rules.warn_after if rules else timedelta(minutes=30)
+        now = datetime.now(KST)  # 읽는 데 걸린 시간까지 넣는다. 앞에서 재면 방금 확인한 조치가 음수로 나온다
         print()
         print_table(("조치", "대상", "상태", "규칙", "경과", "비고"), [_line(a, now, warn, notes) for a in rows])
     finally:

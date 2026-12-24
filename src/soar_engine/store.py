@@ -157,6 +157,7 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         # 커밋이 끝났다고 답한 경보는 전원이 나가도 남아야 한다. 그 뒤에 파일을 지우기 때문이다
         self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("PRAGMA foreign_keys=ON")  # 연결마다 켜야 REFERENCES를 지킨다
         with self.db:
             for sql in SCHEMA:
                 self.db.execute(sql)

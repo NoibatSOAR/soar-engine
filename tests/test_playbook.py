@@ -300,6 +300,10 @@ class KeepTest(Base):
 
 
 class StateTest(Base):
+    def test_records_must_point_to_something(self):
+        with self.assertRaises(sqlite3.IntegrityError), self.store.db:
+            self.store._insert("timeline", {"at": stamp(T0), "what": "active", "action_id": 99})
+
     def test_one_open_action_per_target(self):
         self.put_action("active")
         for state in OPEN:
