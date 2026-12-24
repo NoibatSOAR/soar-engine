@@ -122,7 +122,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(policy.load(self.path, mode="observe").mode, "observe")
 
     def test_host(self):
-        for host in ("msg-01 ", " ", "msg 01", "https://msg-01", "msg-01:9443", "msg-01\\t"):
+        for host in ("msg-01 ", " ", "msg 01", "https://msg-01", "msg-01:9443", "msg..lab", "-msg", "a" * 64, "msg-01\\t"):
             with self.subTest(host=host):
                 self.assertIn("messenger.api.host", self.problems({'host = ""': f'host = "{host}"'}))
 
