@@ -218,6 +218,45 @@ class LiveTest(CommandBase):
         self.modules["account"].answers["check"] = [engine]
         self.assertRegex(self.status("--policy", self.policy), r"user1 +조치됨 .*읽는 사이에 바뀜")
 
+    def test_status_notes_match_the_state_shown(self):
+        """다른 조치를 읽는 동안 앞의 조치가 바뀌었으면 앞서 적은 말을 그대로 보여 주지 않는다."""
+        self.put("unknown", "user1", 0, doing="block")
+        self.put("active", "user2")
+
+        def engine():
+            self.store.change_state(self.store.get_action("A-1"), "active", confirmed_at=stamp())
+            return Result("present", cleared=True)
+
+        self.modules["account"].answers["check"] = [Result("unreadable"), engine]
+        text = self.status("--policy", self.policy, "--check")
+        self.assertRegex(text, r"user1 +조치됨 .*읽는 사이에 바뀜")
+        self.assertRegex(text, r"user2 +조치됨 .*방금 확인함")
+
+    def test_status_does_not_claim_what_the_engine_did(self):
+        self.put("releasing", "user1", doing="release", releasing_at=stamp(datetime.now(KST) - timedelta(minutes=2)))
+
+        def engine():
+            a = self.store.get_action("A-1")
+            self.store.close_release(a, Result("no_answer"), Result("absent"))
+            return Result("unreadable")
+
+        self.modules["account"].answers["check"] = [engine]
+        self.assertRegex(self.status("--policy", self.policy), r"user1 +풀림 .*읽는 사이에 바뀜")
+
+    def test_status_says_it_was_too_early_to_tell(self):
+        """30초가 되기 전에 읽은 답이면, 말을 적을 때 30초가 지났어도 그렇게 알린다."""
+        asked = datetime.now(KST) - timedelta(seconds=29)
+        self.put("unknown", "user1", 0, doing="block", requested_at=stamp(asked))
+
+        def late():
+            early = Result("absent")
+            while datetime.now(KST) - asked < timedelta(seconds=30):
+                pass
+            return early
+
+        self.modules["account"].answers["check"] = [late]
+        self.assertRegex(self.status("--policy", self.policy), r"30초가 안 돼 아직 모름")
+
     def test_status_check_finds_what_was_released_outside(self):
         for user in ("user1", "user2", "user3"):
             self.put("active", user)

@@ -101,6 +101,7 @@ a = store.get_action("A-12")                       # 없으면 None
 module = connect(rules, {a["target_type"]})[a["target_type"]]
 a = store.begin_release("A-12", 푼_사람, 이유)      # 걸려 있는 조치가 아니거나 이미 푼 조치면 None. 그러면 여기서 끝낸다
 sent, found = module.release(a["target_value"], a["rule_number"]), None
+a = store.release_answered(a, sent)                # 풀었다는 답이면 확인하기 전에 적어 둔다
 if sent.status in ("accepted", "already_absent", "no_answer"):
     found = verify(module, a["target_value"], a["rule_number"], "absent")
 store.finish_release(a, sent, found)               # 바뀐 상태를 돌려주고 알림을 남긴다
@@ -108,7 +109,7 @@ store.finish_release(a, sent, found)               # 바뀐 상태를 돌려주�
 
 `already_absent`는 요청하기 전에 이미 풀려 있었다는 뜻이라, 명령한 사람이 아니라 엔진 밖에서 푼 것으로 적습니다.
 
-명령이 도중에 꺼지면 1분 뒤에 엔진이 읽어서 확정합니다. 그 뒤에 늦게 온 결과는 버립니다.
+명령이 도중에 꺼지면 1분 뒤에 엔진이 읽어서 확정합니다. 풀었다는 답을 적어 두었으면 그때를 푼 시각으로 씁니다. 그 뒤에 늦게 온 결과는 버립니다.
 
 ## noibatctl
 

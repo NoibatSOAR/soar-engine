@@ -136,7 +136,7 @@ def _status(args: argparse.Namespace) -> None:
     rules = policy.load(args.policy) if args.policy else None
     store = open_store(args.db)
     try:
-        notes = {}
+        notes, read = {}, {}
         waiting = [
             a
             for a in store.actions_in("unknown", "releasing", *(["active"] if args.check else []))
@@ -146,6 +146,7 @@ def _status(args: argparse.Namespace) -> None:
             book = Playbook(store, rules, connect(rules, {a["target_type"] for a in waiting}))
             for a in waiting:
                 notes[a["action_id"]] = _read_back(book, a)
+                read[a["action_id"]] = store.get_action(f"A-{a['action_id']}")["revision"]
         elif waiting:
             why = "관찰 모드라" if rules else "정책 파일을 주지 않아"
             notes = {a["action_id"]: f"{why} 실제 상태는 확인하지 않음" for a in waiting}
@@ -156,6 +157,9 @@ def _status(args: argparse.Namespace) -> None:
         print(f"판단하지 않은 경보 {left}건, 보내지 않은 알림 {unsent}건")
         # 끝난 조치는 방금 읽어서 끝난 것을 알게 된 것만 보여 준다
         rows = [a for a in store.actions_in(*STATES) if args.all or a["state"] in OPEN or a["action_id"] in notes]
+        for a in rows:  # 다른 조치를 읽는 동안 바뀌었으면 앞서 적은 말이 지금 상태와 맞지 않는다
+            if read.get(a["action_id"], a["revision"]) != a["revision"]:
+                notes[a["action_id"]] = "읽는 사이에 바뀜"
         if not rows:
             print("걸려 있는 조치 없음")
             return
@@ -174,13 +178,13 @@ def _read_back(book: Playbook, a: dict) -> str:
         says = {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음", "changed": "읽는 사이에 바뀜", "too_early": WAIT}
         return says.get(found, "확인하지 못함")
     before = STATES[a["state"]]
+    now = datetime.now(KST)  # 읽기 전에 잰다. 30초 전에 읽은 답을 "확인하지 못함"이라고 하지 않는다
     done = book.settle(a, 1)
     after = book.store.get_action(f"A-{a['action_id']}")
     if done and after["state"] != "unknown":
         return f"방금 확인함({before}이었음)"
     if not done and after["revision"] != a["revision"]:
         return "읽는 사이에 바뀜"
-    now = datetime.now(KST)
     if just_asked(a, now) or a["doing"] == "release" and just_asked(a, now, "releasing_at"):
         return WAIT
     return "확인하지 못함"

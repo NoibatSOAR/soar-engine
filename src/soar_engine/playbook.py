@@ -18,7 +18,17 @@ from datetime import datetime, timedelta
 from soar_engine.blocker import BlockModule, Result, call, verify
 from soar_engine.msgacct import NAME
 from soar_engine.policy import NO_ACCOUNT_RULE, Policy
-from soar_engine.store import NOT_RELEASED, TOO_EARLY, StateChanged, Store, action_notice, just_asked, stamp, unsure_notice
+from soar_engine.store import (
+    NOT_RELEASED,
+    TOO_EARLY,
+    StateChanged,
+    Store,
+    action_notice,
+    blocked_again_notice,
+    just_asked,
+    stamp,
+    unsure_notice,
+)
 
 log = logging.getLogger("soar_engine.playbook")
 
@@ -76,6 +86,7 @@ class Verdict:
     first_at: str | None = None
     closes: str = ""  # 걸려 있는 조치를 풀린 것으로 닫는다. screen은 관리자 화면, outside는 그 밖에서 풀림
     closing: dict | None = None  # 판단할 때 읽은, 걸려 있는 조치. closes가 있으면 이것을 닫는다
+    closed_at: datetime | None = None  # outside만. 풀려 있다는 답을 받은 시각
 
 
 def time_of(event: dict) -> datetime | None:
@@ -320,7 +331,7 @@ class Playbook:
             self.store.change_state(action, "failed", action_notice(action, "failed", "block", why), error=sent.error)
         else:
             if sent.status == "accepted":  # 확인하지 못한 채 풀려도 걸었던 것은 사실이라 상한에 세야 한다
-                action = self.store.set_time(action, "accepted_at")
+                action = self.store.set_time(action, "accepted_at", sent.at)
             self.settle(action, self.policy.verify_attempts)
         return v.outcome, v.reason
 
@@ -340,7 +351,7 @@ class Playbook:
                 return None
             return replace(v, outcome="notify", reason="still_after", detail=name)
         if found.status == "absent" and not just_asked(a, found.at):
-            return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside")
+            return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside", closed_at=found.at)
         why = TOO_EARLY if found.status == "absent" else found.error or "읽지 못함"
         return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {why}")
 
@@ -375,7 +386,7 @@ class Playbook:
         """조치할 때는 못 본 효과(연결이 모두 끊김)를 나중에 읽었으면 그 시각을 적는다. 적었으면 True."""
         if not found.cleared or a["effect_at"]:
             return False
-        self.store.set_time(a, "effect_at")
+        self.store.set_time(a, "effect_at", found.at)
         return True
 
     def _released_outside(self, a: dict, found: Result) -> bool:
@@ -398,10 +409,10 @@ class Playbook:
             found = Result("unreadable", error="관찰 모드라 확인하지 않음")
 
         if state == "releasing":
-            # 명령이 꺼져 해제 요청의 답은 모른다
-            return self.store.finish_release(a, Result("no_answer"), found) != state
+            # 풀었다는 답을 받았으면 release_accepted_at에 있다. 없으면 답을 모르는 것이다
+            return self.store.close_release(a, Result("no_answer"), found)
         if doing == "block" and found.status == "present":
-            effect = {"effect_at": stamp()} if found.cleared else {}  # 연결은 정지한 뒤에 끊기므로 더 늦을 수 있다
+            effect = {"effect_at": stamp(found.at)} if found.cleared else {}  # 연결은 정지한 뒤에 끊기므로 더 늦을 수 있다
             note = self._active_notice(a, found)
             return change(a, "active", note, confirmed_at=stamp(found.seen_at), error=None, **effect)
         ours = a["release_accepted_at"]  # 해제 요청이 풀었다고 답한 시각
@@ -410,13 +421,13 @@ class Playbook:
         if state == "unknown" and doing == "release" and found.status == "present" and just_asked(a, found.at, "releasing_at"):
             return False  # 답을 못 받은 해제가 늦게 처리되거나, 푼 것이 아직 안 보일 수 있다
         if state == "unknown" and ours and found.status in ("absent", "present"):
-            text = "[풀림] {} 확인했습니다."
-            if found.status == "present":  # 엔진의 조치로 되살리면 남이 건 것을 이 번호로 풀게 된다
-                text = "[풀림] {} 하였습니다. 지금 걸려 있는 것은 그 뒤에 엔진 밖에서 건 것으로 보입니다."
-            return change(a, "released", action_notice(a, "released", "release", text), released_at=ours)
+            note = action_notice(a, "released", "release", "[풀림] {} 확인했습니다.")
+            if found.status == "present":
+                note = blocked_again_notice(a)
+            return change(a, "released", note, released_at=ours)
         if state == "unknown" and doing == "release" and found.status == "present":
             note = action_notice(a, "release_failed", "release", "[해제 실패] {} 하였으나 아직 걸려 있습니다.")
-            at = stamp()  # 정지를 확인하지 못한 채 해제를 요청했으면 걸린 것을 지금 처음 확인한 것이다
+            at = stamp(found.at)  # 정지를 확인하지 못한 채 해제를 요청했으면 걸린 것을 지금 처음 확인한 것이다
             seen = {"confirmed_at": a["confirmed_at"] or at}
             if found.cleared:
                 seen["effect_at"] = a["effect_at"] or at
@@ -479,7 +490,7 @@ class Playbook:
         if v.closes:
             screen = v.closes == "screen"
             close = (v.closing, {
-                "released_at": stamp(time_of(event) if screen else None), "release_path": v.closes,
+                "released_at": stamp(time_of(event) if screen else v.closed_at), "release_path": v.closes,
                 "released_by": event["actor"] if screen else None,
                 "release_reason": "false_positive_screen" if screen else None,
             })  # fmt: skip

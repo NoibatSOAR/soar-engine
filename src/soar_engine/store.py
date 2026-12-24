@@ -433,7 +433,7 @@ class Store:
                 self._insert("notices", notice)
         return moved
 
-    def set_time(self, a: dict, column: str) -> dict:
+    def set_time(self, a: dict, column: str, at: datetime) -> dict:
         """상태는 그대로 두고 시각 하나만 적는다. 이미 적혀 있으면 두고, 지금의 조치를 돌려준다.
 
         판단에 쓰는 시각이라 revision도 올린다. 앞서 읽은 기록으로 하던 판단은 다시 하게 된다.
@@ -441,7 +441,7 @@ class Store:
         with self.db:
             self.db.execute(
                 f"UPDATE actions SET {column} = ?, revision = revision + 1 WHERE action_id = ? AND revision = ? AND {column} IS NULL",
-                (stamp(), a["action_id"], a["revision"]),
+                (stamp(at), a["action_id"], a["revision"]),
             )
         return self.get_action(f"A-{a['action_id']}")
 
@@ -452,7 +452,7 @@ class Store:
             if not (once and self._row(same, notice)):
                 self._insert("notices", notice)
 
-    # ---- 해제. noibatctl release가 get_action, begin_release, finish_release 순서로 부른다
+    # ---- 해제. noibatctl release가 get_action, begin_release, release_answered, finish_release 순서로 부른다
     def get_action(self, ref: str) -> dict | None:
         """A-12 같은 조치 번호로 찾는다. target_type, target_value, rule_number, state 등이 들어 있다. 없으면 None."""
         m = re.fullmatch(r"A-([0-9]{1,9})", ref.strip(), re.I)
@@ -476,6 +476,19 @@ class Store:
             return None
         return a | fields | {"state": "releasing", "revision": a["revision"] + 1, "before": a}
 
+    def release_answered(self, a: dict, sent: Result) -> dict:
+        """모듈의 release가 풀었다고 답했으면 확인하기 전에 그 시각을 적는다. finish_release에 넘길 조치를 돌려준다.
+
+        확인하는 동안 명령이 꺼지거나 1분이 지나 엔진이 먼저 확정해도, 이 답이 남아 있어야 언제 풀렸는지 안다.
+        """
+        if sent.status != "accepted":
+            return a
+        now = self.set_time(a, "release_accepted_at", sent.at)
+        if now["release_accepted_at"] != stamp(sent.at):
+            return a  # 엔진이 먼저 확정했다. finish_release도 아무것도 바꾸지 않는다
+        # 지금의 revision이 아니라 내가 올린 것을 준다. 그 사이에 엔진이 확정했으면 finish_release가 바꾸지 않아야 한다
+        return a | {"release_accepted_at": now["release_accepted_at"], "revision": a["revision"] + 1}
+
     def finish_release(self, a: dict, sent: Result, found: Result | None = None) -> str:
         """begin_release가 돌려준 조치에 해제의 결과를 적고 알림을 남긴다. 바뀐 상태를 돌려준다.
 
@@ -484,6 +497,11 @@ class Store:
         sent는 모듈의 release가, found는 그 뒤의 verify(…, "absent")가 돌려준 답이다.
         sent가 refused나 mismatch면 확인할 것이 없으므로 found를 주지 않는다.
         """
+        self.close_release(a, sent, found)
+        return self.get_action(f"A-{a['action_id']}")["state"]
+
+    def close_release(self, a: dict, sent: Result, found: Result | None = None) -> bool:
+        """finish_release가 하는 일. 이 호출이 바꿨으면 True."""
         if a["state"] != "releasing":
             raise ValueError("begin_release가 돌려준 조치가 아님")
         result, fields = found or sent, {}
@@ -494,20 +512,23 @@ class Store:
             # 아니면 엔진 밖이다. 엔진 밖의 누구인지는 화면 해제 경보가 오면 고친다
             earlier = a["before"]["doing"] == "release"
             fields |= {k: a["before"][k] for k in WHO} if earlier else dict.fromkeys(WHO) | {"release_path": "outside"}
-        if sent.status == "already_absent":
-            result = replace(sent, status="absent")  # 풀려 있다는 확답이다. 뒤의 확인을 못 했어도 쓴다
-        if result.status == "absent" and sent.status != "accepted" and just_asked(a, result.at):
+        ours = fields.get("release_accepted_at") or a["release_accepted_at"]  # 풀었다고 답한 시각
+        if sent.status == "already_absent" and (result.status != "absent" or not just_asked(a, sent.at)):
+            result = replace(sent, status="absent")  # 풀려 있다는 확답이다. 믿을 수 있는 가장 이른 답을 쓴다
+        if result.status == "absent" and not ours and just_asked(a, result.at):
             result = Result("unreadable", error=TOO_EARLY)  # 여기서 닫으면 뒤늦게 걸린 것이 기록 없이 남는다
         if result.status == "absent":
             to, by = "released", a | fields
             # 확인하는 동안에 난 경보를 풀기 전의 것으로 거르지 않도록, 풀었다는 답을 받은 때로 적는다
-            fields["released_at"] = fields.get("release_accepted_at") or stamp(result.seen_at or result.at)
+            fields["released_at"] = ours or stamp(result.seen_at or result.at)
             if by["release_path"] == "outside":
                 text = f"[풀려 있음] {a['released_by']}이(가) 풀기 전에 이미 엔진 밖에서 {{}} 푼 것으로 보입니다."
                 note = action_notice(a, "released_outside", "block", text)
             else:
                 who = f"푼 사람 {by['released_by']}, 이유 {by['release_reason']}"
                 note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
+        elif ours and result.status == "present" and not just_asked(a, result.at, "releasing_at"):
+            to, note, fields["released_at"] = "released", blocked_again_notice(a), ours
         elif result.status == "refused":
             # 앞선 해제도 결과를 모르면 그 해제를 한 사람과 이유가 남아 있어야 한다
             to, fields = a["release_from"], {k: a["before"][k] for k in NOT_RELEASED}
@@ -518,8 +539,7 @@ class Store:
             to = "unknown"
             fields["doing"] = "release"
             note = unsure_notice(a, "release", result.error)
-        self.change_state(a, to, note, detail=result.error, **{"error": result.error} | fields)
-        return self.get_action(f"A-{a['action_id']}")["state"]
+        return self.change_state(a, to, note, detail=result.error, **{"error": result.error} | fields)
 
     def _move(self, a: dict, to: str, at: str, detail: str | None = None, **fields: object) -> bool:
         action_id, state = a["action_id"], a["state"]
@@ -550,6 +570,12 @@ WORDS = {
     ("ip", "release"): "차단 해제를",
     ("account", "release"): "계정 정지 해제를",
 }
+
+
+def blocked_again_notice(action: dict) -> dict:
+    """풀었다는 답을 받았는데 30초 뒤에도 걸려 있을 때. 엔진의 조치로 되살리면 남이 건 것을 이 번호로 풀게 된다."""
+    text = "[풀림] {} 하였습니다. 지금 걸려 있는 것은 그 뒤에 엔진 밖에서 건 것으로 보입니다."
+    return action_notice(action, "released", "release", text)
 
 
 def action_notice(action: dict, reason: str, doing: str, text: str) -> dict:

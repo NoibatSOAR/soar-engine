@@ -200,7 +200,7 @@ class ActTest(ActBase):
             self.assertIsNotNone(seen)
             read()
             with mock.patch("soar_engine.store.stamp", return_value="나중"):
-                self.store.set_time(self.action(), "effect_at")  # 두 프로그램이 같이 읽어도 먼저 적은 것이 남는다
+                self.store.set_time(self.action(), "effect_at", datetime.now(KST))  # 두 프로그램이 같이 읽어도 먼저 적은 것이 남는다
             self.assertEqual(self.action()["effect_at"], seen)
 
     def test_accepted_but_released_before_it_was_seen(self):
@@ -373,7 +373,7 @@ class AlreadyTest(ActBase):
             self.store.db.execute("UPDATE actions SET effect_at = NULL")
 
         def raced():
-            self.store.set_time(self.action(), "effect_at")
+            self.store.set_time(self.action(), "effect_at", datetime.now(KST))
             return Result("unreadable")
 
         self.account.answers["check"] = [raced]
@@ -991,6 +991,113 @@ class ReleaseTest(ActBase):
         a, at = self.store.begin_release("A-2", "팀원", "test"), datetime.now(KST) - timedelta(milliseconds=500)
         self.assertEqual(self.store.finish_release(a, Result("accepted", at=at), Result(found)), "unknown")
         return at
+
+    def answered(self):
+        """풀었다는 답을 적은 뒤, 확인이 1분을 넘긴 것으로 한다. 명령이 가진 조치와 답을 받은 시각을 돌려준다."""
+        self.suspend()
+        self.waited()
+        a, at = self.store.begin_release("A-2", "팀원", "test"), datetime.now(KST)
+        self.account.on.clear()
+        sent = Result("accepted", at=at)
+        a = self.store.release_answered(a, sent)
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET releasing_at = ? WHERE action_id = 2", (stamp(at - timedelta(minutes=2)),))
+        return a, sent
+
+    def test_command_dies_after_the_answer(self):
+        """확인하던 명령이 꺼져도 풀었다는 답은 남는다. 그 뒤에 난 경보를 버리지 않는다."""
+        _, sent = self.answered()
+        self.assertEqual(self.suspend(at=sent.at + timedelta(milliseconds=1)), ("act", "rule"))
+        old = self.store.get_action("A-2")
+        self.assertEqual((old["state"], old["released_at"], old["released_by"]), ("released", stamp(sent.at), "팀원"))
+
+    def test_engine_settles_while_the_command_verifies(self):
+        """확인이 1분을 넘기는 사이에 남이 다시 정지해도, 그것을 앞선 조치로 되살리지 않는다."""
+        a, sent = self.answered()
+        self.account.on["user1"] = None  # 사람이 다시 정지함
+        self.book.recover()
+        now = self.store.get_action("A-2")
+        self.assertEqual((now["state"], now["released_at"]), ("released", stamp(sent.at)))
+        self.assertIn("그 뒤에 엔진 밖에서", self.last("notices")["body"])
+        self.assertEqual(self.store.finish_release(a, sent, Result("present")), "released")  # 늦은 결과는 버린다
+        self.assertEqual(self.store.get_action("A-2"), now)
+        self.assertIsNone(self.store.begin_release("A-2", "팀원2", "test"))
+
+    def test_answer_after_the_engine_settled(self):
+        self.suspend()
+        self.waited()
+        a = self.store.begin_release("A-2", "팀원", "test")
+        self.assertTrue(self.store.close_release(a, Result("no_answer"), Result("absent")))
+        now = self.store.get_action("A-2")
+        self.assertEqual(self.store.release_answered(a, Result("accepted")), a)
+        self.assertFalse(self.store.close_release(a, Result("accepted"), Result("absent")))
+        self.assertEqual(self.store.get_action("A-2"), now)
+
+    def test_engine_settles_right_after_the_answer_is_kept(self):
+        """답을 적은 바로 뒤에 엔진이 확정해도, 명령의 늦은 결과가 그것을 덮지 않는다."""
+        a, read = self.store.begin_release("A-1", "팀원", "test"), self.store.get_action
+
+        def engine(ref):
+            self.store.get_action = read
+            self.assertTrue(self.store.close_release(read(ref), Result("no_answer"), Result("absent")))
+            return read(ref)
+
+        self.store.get_action = engine
+        a = self.store.release_answered(a, Result("accepted"))
+        self.assertFalse(self.store.close_release(a, Result("accepted"), Result("unreadable")))
+        self.assertEqual(self.store.get_action("A-1")["state"], "released")
+
+    def test_only_an_accepted_answer_is_kept_early(self):
+        a = self.store.begin_release("A-1", "팀원", "test")
+        for status in ("no_answer", "already_absent", "mismatch", "refused"):
+            self.assertEqual(self.store.release_answered(a, Result(status)), a)
+        self.assertIsNone(self.store.get_action("A-1")["release_accepted_at"])
+
+    def test_blocked_again_while_verifying(self):
+        """확인이 30초를 넘겨 "걸려 있음"으로 끝났으면 그 자리에서 닫는다."""
+        for seconds, want in ((29, "unknown"), (31, "released")):
+            with self.subTest(seconds=seconds):
+                self.setUp()
+                a, at = self.store.begin_release("A-1", "팀원", "test"), datetime.now(KST)
+                found = Result("present", at=at + timedelta(seconds=seconds))
+                self.assertEqual(self.store.finish_release(a, Result("accepted", at=at), found), want)
+        self.assertEqual(self.store.get_action("A-1")["released_at"], stamp(at))
+        self.assertIn("그 뒤에 엔진 밖에서", self.last("notices")["body"])
+
+    def test_the_earliest_answer_that_can_be_trusted(self):
+        """이미 풀려 있다는 답이 30초 전, 확인이 30초 뒤면 확인한 답으로 닫는다. 둘 다 뒤면 먼저 온 답을 쓴다."""
+        for first, second, want in ((29, 31, 31), (31, 32, 31), (28, 29, None)):
+            with self.subTest(first=first, second=second):
+                self.setUp()
+                self.suspend()
+                asked = datetime.fromisoformat(self.action()["requested_at"])
+                a = self.store.begin_release("A-2", "팀원", "test")
+                sent, found = (Result(s, at=asked + timedelta(seconds=n)) for s, n in (("already_absent", first), ("absent", second)))
+                self.assertEqual(self.store.finish_release(a, sent, found), "released" if want else "unknown")
+                self.assertEqual(self.action()["released_at"], want and stamp(asked + timedelta(seconds=want)))
+
+    def test_times_are_when_the_answers_came(self):
+        """적는 시각이 아니라 답을 받은 시각을 남긴다. 그 사이에 난 경보의 앞뒤가 뒤바뀌지 않는다."""
+        t = [datetime.now(KST) + timedelta(seconds=n) for n in (10, 20, 40)]
+        self.account.answers["block"] = [Result("accepted", at=t[0])]
+        self.account.answers["check"] = [Result("present", cleared=True, at=t[1])]
+        self.suspend()
+        a = self.action()
+        self.assertEqual([a[k] for k in ("accepted_at", "confirmed_at", "effect_at")], [stamp(t[0]), stamp(t[1]), stamp(t[1])])
+        self.account.answers["check"] = [Result("absent", at=t[2])]
+        self.assertEqual(self.suspend(at=t[2] + timedelta(seconds=1)), ("notify", "released_outside"))
+        self.assertEqual(self.store.get_action("A-2")["released_at"], stamp(t[2]))
+
+    def test_web_requests_while_releasing_still_count(self):
+        """해제하는 동안의 웹 요청 두 건은 평소처럼 기록만 한다. 버리지 않으므로 풀린 뒤의 한 건과 합쳐 3건이 된다."""
+        a, at = self.store.begin_release("A-1", "팀원", "test"), datetime.now(KST)
+        a = self.store.release_answered(a, Result("accepted", at=at))
+        self.ip.on.clear()
+        for n in (1, 2):
+            t = at + timedelta(seconds=n)
+            self.assertEqual(self.judge("100001", IP, t, request_id=f"r{n}"), ("record", "below_repeat"))
+        self.store.finish_release(a, Result("accepted", at=at), Result("absent", at=at + timedelta(seconds=3)))
+        self.assertEqual(self.judge("100001", IP, at + timedelta(seconds=4), request_id="r4"), ("act", "repeat"))
 
     def test_alert_after_an_accepted_release(self):
         """풀었다는 답을 받은 뒤에 난 경보는, 풀린 것을 늦게 확인했어도 버리지 않는다."""
