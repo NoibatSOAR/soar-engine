@@ -230,7 +230,7 @@ class ActTest(ActBase):
         self.waited()
         self.assertTrue(self.book.settle(self.action(), 1))
         self.assertEqual((self.action()["state"], self.action()["accepted_at"]), ("failed", None))
-        self.assertEqual(self.store.suspended_in(1, False), set())
+        self.assertEqual(self.store.suspended_in(1, False), {"user1"})  # 읽기 전에 사람이 풀었을 수 있어 상한에는 센다
 
     def test_no_answer_is_read_not_sent_again(self):
         def lost():  # 정지는 됐는데 응답을 받지 못했다
@@ -570,12 +570,12 @@ class AlreadyTest(ActBase):
         self.assertEqual(self.action()["release_path"], "outside")
 
     def test_told_it_was_applied_after_all(self):
-        """답을 못 받아 실패로 닫았어도, 화면에서 풀었다는 경보가 오면 정지했던 것으로 고치고 상한에 센다."""
+        """답을 못 받아 실패로 닫았어도, 화면에서 풀었다는 경보가 오면 정지했던 것으로 고친다. 그 전에도 상한에는 센다."""
         self.unknown("block")
         t = datetime.now(KST)
         self.account.on.clear()
         self.assertTrue(self.book.settle(self.action(), 1))
-        self.assertEqual((self.action()["state"], self.store.suspended_in(1, False)), ("failed", set()))
+        self.assertEqual((self.action()["state"], self.store.suspended_in(1, False)), ("failed", {"user1"}))
         after = datetime.now(KST) + timedelta(seconds=5)
         self.assertEqual(self.judge("102005", "user1", after, actor="admin2")[0], "record")  # 닫은 뒤에 남이 걸었다 푼 것
         self.assertEqual(self.judge("102005", "user1", t, after, actor="admin1"), ("notify", "screen_release"))
