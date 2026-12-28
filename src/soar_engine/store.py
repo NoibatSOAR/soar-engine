@@ -346,16 +346,16 @@ class Store:
             (run_id,),
         ).fetchone()[0]
 
-    def suspended_in(self, run_id: int, count_would: bool) -> set[str]:
-        """이 실행에서 정지했거나 정지했을 수 있는 계정들. 푼 것도 들어간다.
+    def suspended_since(self, since: str, count_would: bool) -> set[str]:
+        """since보다 뒤에 정지했거나 정지했을 수 있는 계정들. 푼 것도 들어가고, 테스트 실행이 바뀌어도 이어서 센다.
 
         요청하지 않았거나 거절된 실패는 뺀다. 답을 못 받고 다시 읽었을 때 걸려 있지 않아 실패로 닫은 것(doing이 block)은
         센다. 읽기 전에 사람이 풀었을 수 있고, 그 경보가 늦게 오면 그 사이에 상한을 넘긴다.
         """
         rows = self.db.execute(
-            "SELECT target_value FROM actions WHERE target_type = 'account' AND run_id = ?"
+            "SELECT target_value FROM actions WHERE target_type = 'account' AND planned_at > ?"
             " AND (state != 'failed' OR doing = 'block') AND (state != 'would_act' OR ?)",
-            (run_id, count_would),
+            (since, count_would),
         )
         return {r[0] for r in rows}
 

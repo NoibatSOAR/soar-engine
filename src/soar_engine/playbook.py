@@ -77,7 +77,7 @@ class Facts:
     closed_unseen: dict | None = None  # 이 화면 해제로 풀린 것을 모르는 채 닫은 조치
     would: dict | None = None  # 관찰 모드에서 이 실행에 "했을 것"으로 적은 조치
     blocked_ips: int = 0
-    suspended: frozenset[str] = frozenset()  # 이 실행에서 정지한 계정들
+    suspended: frozenset[str] = frozenset()  # 최근에(policy.suspend_window) 정지한 계정들
 
 
 @dataclass(frozen=True)
@@ -153,8 +153,10 @@ def judge(event: dict, policy: Policy, facts: Facts, now: datetime) -> Verdict:
     if event["target_type"] == "ip" and facts.blocked_ips >= policy.ip_max_active:
         return Verdict("notify", "limit", f"동시에 차단한 주소 {facts.blocked_ips}개", **evidence)
     if event["target_type"] == "account" and target not in facts.suspended:
-        if len(facts.suspended) >= policy.max_suspend_per_run:
-            return Verdict("notify", "limit", f"이번 실행에서 정지한 계정 {len(facts.suspended)}개", **evidence)
+        if len(facts.suspended) >= policy.max_suspend:
+            minutes = f"{policy.suspend_window.total_seconds() / 60:g}"
+            detail = f"최근 {minutes}분에 정지한 계정 {len(facts.suspended)}개. 정지하려면 관리자 화면에서 해야 함"
+            return Verdict("notify", "limit", detail, **evidence)
     if policy.mode == "respond":
         return Verdict("act", reason, detail, **evidence)
     if event["target_type"] == "account":
@@ -324,7 +326,7 @@ class Playbook:
         action |= {"rule_number": found.free_number, "before_state": found.status}
         ref = f"A-{self._write(event, v, now, action)}"
         action = self.store.get_action(ref)
-        if not self.store.begin_request(action):  # 그대로 보내면 새 실행의 계정 상한에 세지 않는 조치가 된다
+        if not self.store.begin_request(action):  # 새 실행보다 먼저 난 경보로는 조치하지 않는다
             why = "요청하기 전에 새 테스트 실행이 시작됨"
             note = action_notice(action, "failed", "block", f"[실패] {{}} 하지 않았습니다. {why}")
             self.store.change_state(action, "failed", note, error=why)
@@ -525,7 +527,7 @@ class Playbook:
             closed_unseen=self.store.closed_unseen(kind, target, stamp(at)) if screen and at else None,
             would=self.store.would_action(run_id, kind, target) if observe else None,
             blocked_ips=self.store.count_ip(run_id if observe else None),
-            suspended=frozenset(self.store.suspended_in(run_id, count_would=observe)),
+            suspended=frozenset(self.store.suspended_since(stamp(now - self.policy.suspend_window), count_would=observe)),
         )
 
     def _save(self, event: dict, v: Verdict, now: datetime) -> tuple[str, str]:

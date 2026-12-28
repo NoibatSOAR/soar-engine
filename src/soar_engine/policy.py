@@ -46,7 +46,8 @@ class Policy:
     waf_action: str
     admin_login_action: str
     notify_only_rules: frozenset[str]
-    max_suspend_per_run: int
+    max_suspend: int
+    suspend_window: timedelta
     exempt_users: frozenset[str]
     api_host: str
     api_port: int
@@ -139,7 +140,8 @@ FIELDS = {
     "ip.admin_login.action": _one_of("block", "notify"),
     "messenger.auto_suspend_rules": _list_of(int),
     "messenger.notify_only_rules": _list_of(int),
-    "messenger.max_suspend_per_run": _int(1, 100),
+    "messenger.max_suspend": _int(1, 100),
+    "messenger.suspend_window_s": _int(1, 86400),
     "messenger.exempt_users": _names,
     "messenger.api.host": _host,
     "messenger.api.port": _int(1, 65535),
@@ -202,7 +204,8 @@ def load(path: Path, mode: str | None = None) -> Policy:
         waf_action=values["ip.waf.action"],
         admin_login_action=values["ip.admin_login.action"],
         notify_only_rules=frozenset(map(str, values["messenger.notify_only_rules"])),
-        max_suspend_per_run=values["messenger.max_suspend_per_run"],
+        max_suspend=values["messenger.max_suspend"],
+        suspend_window=timedelta(seconds=values["messenger.suspend_window_s"]),
         exempt_users=frozenset(values["messenger.exempt_users"]),
         api_host=values["messenger.api.host"],
         api_port=values["messenger.api.port"],

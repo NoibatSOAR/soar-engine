@@ -46,7 +46,8 @@ action = "block"
 [messenger]
 auto_suspend_rules = [102002, 102003, 102050]
 notify_only_rules = [102001]      # 로그인하지 않은 접속. 정지할 계정이 없다
-max_suspend_per_run = 3           # 테스트 실행 한 번에 정지하는 계정 수. 푼 계정도 센다
+max_suspend = 3                   # 스스로 정지하는 서로 다른 계정 수. 넘으면 정지하지 않고 알린다. 푼 계정도 센다
+suspend_window_s = 900            # 이 시간 안에 정지한 계정만 센다. 정지는 이 시간이 지나도 사람이 풀 때까지 이어진다
 exempt_users = []                 # owner는 적지 않아도 정지하지 않는다
 
 [messenger.api]

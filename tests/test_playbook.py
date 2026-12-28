@@ -233,7 +233,8 @@ class JudgeTest(Base):
         got = [self.judge("102002", f"user{i}", T0) for i in range(4)]
         self.assertEqual(got, [("would_act", "rule")] * 3 + [("notify", "limit")])
         self.store.start_run("2차", stamp(T0))
-        self.assertEqual(self.judge("102002", "user9", T0), ("would_act", "rule"))
+        self.assertEqual(self.judge("102002", "user9", sec(899)), ("notify", "limit"))
+        self.assertEqual(self.judge("102002", "user9", sec(900)), ("would_act", "rule"))
 
     def test_same_address_is_one_even_after_changing_mode(self):
         """관찰하다가 대응으로 바꿔 막은 주소를 다시 관찰 모드에서 두 번 세지 않는다."""

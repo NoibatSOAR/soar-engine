@@ -174,7 +174,7 @@ class ActTest(ActBase):
         self.account.answers["block"] = [Result("already_present")]
         self.assertEqual(self.suspend(), ("act", "rule"))
         self.assertEqual((self.action()["state"], self.last("notices")["reason"]), ("failed", "already_outside"))
-        self.assertEqual((self.log, self.store.suspended_in(1, False)), (["lookup", "block"], set()))
+        self.assertEqual((self.log, self.store.suspended_since("", False)), (["lookup", "block"], set()))
         self.assertIsNone(self.store.begin_release("A-1", "팀원", "test"))
 
     def test_new_run_before_the_request(self):
@@ -221,7 +221,7 @@ class ActTest(ActBase):
         a = self.action()
         self.assertEqual((a["state"], a["release_path"], self.last("notices")["reason"]),
                          ("released", "outside", "released_outside"))  # fmt: skip
-        self.assertEqual(self.store.suspended_in(1, False), {"user1"})
+        self.assertEqual(self.store.suspended_since("", False), {"user1"})
 
     def test_not_there_right_after_asking_is_not_the_end(self):
         """응답을 못 받은 요청은 늦게 처리될 수 있다. 바로 실패로 닫으면 엔진이 건 정지가 기록 없이 남는다."""
@@ -241,7 +241,7 @@ class ActTest(ActBase):
         self.waited()
         self.assertTrue(self.book.settle(self.action(), 1))
         self.assertEqual((self.action()["state"], self.action()["accepted_at"]), ("failed", None))
-        self.assertEqual(self.store.suspended_in(1, False), {"user1"})  # 읽기 전에 사람이 풀었을 수 있어 상한에는 센다
+        self.assertEqual(self.store.suspended_since("", False), {"user1"})  # 읽기 전에 사람이 풀었을 수 있어 상한에는 센다
 
     def test_no_answer_is_read_not_sent_again(self):
         def lost():  # 정지는 됐는데 응답을 받지 못했다
@@ -323,7 +323,20 @@ class ActTest(ActBase):
         self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
         self.store.start_run("다음 실행")  # IP는 실행이 바뀌어도 걸려 있는 수를 이어서 센다
         self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
-        self.assertEqual(self.suspend("user4")[0], "act")
+        self.assertEqual(self.suspend("user4"), ("notify", "limit"))  # 계정도 이어서 센다
+
+    def test_each_account_gives_its_slot_back_after_15_minutes(self):
+        t = datetime.now(KST)
+        for i, minutes in enumerate((20, 14, 5, 1)):
+            self.put_action("active", f"user{i}", "account", at=t - timedelta(minutes=minutes))
+        self.assertEqual(self.suspend("user4"), ("notify", "limit"))  # 20분 전의 것은 세지 않아 3개다
+        self.assertIn("최근 15분에 정지한 계정 3개", self.last("notices")["body"])
+        self.restart()  # 껐다 켜도 0부터 세지 않는다
+        self.assertEqual(self.suspend("user4"), ("notify", "limit"))
+        self.assertEqual(self.judge("102002", "user4", t + timedelta(seconds=59), t + timedelta(seconds=59))[1], "limit")
+        self.assertEqual(self.judge("102002", "user4", t + timedelta(minutes=1), t + timedelta(minutes=1)), ("act", "rule"))
+        self.assertEqual(self.judge("102002", "user5", t + timedelta(minutes=1), t + timedelta(minutes=1))[1], "limit")
+        self.assertEqual({a["state"] for a in self.rows("actions")}, {"active"})  # 정지는 풀리지 않는다
 
     def test_observed_accounts_do_not_use_up_the_limit(self):
         """같은 실행에서 관찰 모드로 적은 "했을 것"은 대응 모드로 바꾼 뒤의 상한에 세지 않는다."""
@@ -529,7 +542,7 @@ class AlreadyTest(ActBase):
 
     def test_released_while_records_are_read(self):
         """판단에 쓸 기록을 읽는 사이에 해제가 끝나도, 풀기 전에 난 경보로 다시 정지하지 않는다."""
-        for name in ("open_action", "last_release", "suspended_in"):
+        for name in ("open_action", "last_release", "suspended_since"):
             with self.subTest(before=name):
                 real, once = getattr(self.store, name), []
 
@@ -767,13 +780,13 @@ class AlreadyTest(ActBase):
         t = datetime.now(KST)
         self.account.on.clear()
         self.assertTrue(self.book.settle(self.action(), 1))
-        self.assertEqual((self.action()["state"], self.store.suspended_in(1, False)), ("failed", {"user1"}))
+        self.assertEqual((self.action()["state"], self.store.suspended_since("", False)), ("failed", {"user1"}))
         after = datetime.now(KST) + timedelta(seconds=5)
         self.assertEqual(self.judge("102005", "user1", after, actor="admin2")[0], "record")  # 닫은 뒤에 남이 걸었다 푼 것
         self.assertEqual(self.judge("102005", "user1", t, after, actor="admin1"), ("notify", "screen_release"))
         a = self.action()
         self.assertEqual((a["state"], a["released_by"], a["released_at"]), ("released", "admin1", stamp(t)))
-        self.assertEqual(self.store.suspended_in(1, False), {"user1"})
+        self.assertEqual(self.store.suspended_since("", False), {"user1"})
 
     def test_refused_action_is_not_a_release(self):
         self.account.on.clear()
