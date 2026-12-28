@@ -14,7 +14,7 @@ EXAMPLE = Path(__file__).parents[1] / "policy.example.toml"
 RESPOND = {
     'mode = "observe"': 'mode = "respond"',
     '"192.0.2.10/32"': '"8.8.8.8/32"',
-    'acl_id = ""': 'acl_id = "acl-0"',
+    'acl_id = ""': 'acl_id = "acl-0123456789abcdef0"',
     'region = ""': 'region = "ap-northeast-2"',
     'host = ""': 'host = "127.0.0.1"',
     'ca_file = ""': 'ca_file = "server.pem"',
@@ -130,8 +130,19 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(host=host):
                 self.assertIn("messenger.api.host", self.problems({'host = ""': f'host = "{host}"'}))
 
+    def test_acl_and_region(self):
+        """오타가 있으면 첫 공격 때가 아니라 켤 때 알아야 한다."""
+        for key, wrong, right in (
+            ("acl_id", ("acl-0", "acl-0123456789ABCDEF0", "acl-0123456789abcdefg", "vpc-0123456789abcdef0", " "), "acl-1a2b3c4d"),
+            ("region", ("ap-northeast", "ap-northeast-2a", "AP-NORTHEAST-2", "seoul", "ap-northeast-2 "), "us-gov-west-1"),
+        ):  # fmt: skip
+            for value in wrong:
+                with self.subTest(value=value):
+                    self.assertIn(f"ip.nacl.{key}", self.problems({f'{key} = ""': f'{key} = "{value}"'}))
+            policy.load(self.write({f'{key} = ""': f'{key} = "{right}"'}))
+
     def test_ip_module_is_not_needed_when_ip_rules_only_notify(self):
-        text = self.write(RESPOND | {'acl_id = ""': 'acl_id = " "'}).read_text(encoding="utf-8")
+        text = self.write({old: new for old, new in RESPOND.items() if "acl_id" not in old}).read_text(encoding="utf-8")
         self.path.write_text(re.sub(r'action = "block"', 'action = "notify"', text), encoding="utf-8")
         self.assertFalse(policy.load(self.path).blocks_ip)
 

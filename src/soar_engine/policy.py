@@ -90,6 +90,11 @@ def _host(v: object) -> str | None:
     return None if good else "서버 이름이나 IPv4 주소여야 함"
 
 
+def _like(pattern: str, example: str) -> Callable[[object], str | None]:
+    # 비어 있어도 되는지는 모드에 따라 달라 _check_respond가 본다
+    return lambda v: None if v == "" or isinstance(v, str) and re.fullmatch(pattern, v) else f"{example} 같은 모양이어야 함"
+
+
 def _one_of(*allowed: str) -> Callable[[object], str | None]:
     return lambda v: None if v in allowed else f"{', '.join(allowed)} 가운데 하나여야 함"
 
@@ -123,8 +128,8 @@ FIELDS = {
     "verify.interval_s": _seconds,
     "ip.max_active": _int(1, 18),  # 네트워크 ACL의 규칙은 기본 20개까지고, 허용 규칙과 기본 거부 규칙이 둘을 쓴다
     "ip.exempt_cidrs": _list_of(str),
-    "ip.nacl.acl_id": _maybe_text,
-    "ip.nacl.region": _maybe_text,
+    "ip.nacl.acl_id": _like(r"acl-([0-9a-f]{8}|[0-9a-f]{17})", "acl-0123456789abcdef0"),
+    "ip.nacl.region": _like(r"[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}", "ap-northeast-2"),
     "ip.waf.rule_ids": _list_of(int),
     "ip.waf.repeat_count": _int(1, 1000),
     "ip.waf.repeat_window_s": _int(1, 86400),
