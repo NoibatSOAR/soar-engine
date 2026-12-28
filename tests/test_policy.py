@@ -59,6 +59,7 @@ class PolicyTest(unittest.TestCase):
             "repeat_count = 3 ": 'repeat_count = "3" ',
             "attempts = 5": "attempts = 0",
             "interval_s = 1.0": "interval_s = nan",
+            "timeout_s = 2.0": "timeout_s = 10.1",
             'mode = "observe"': 'mode = "replay"',
             "exempt_users = []": "exempt_users = [1]",
             'version = "example"': 'version = " "',
@@ -66,6 +67,13 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertIn(re.split(" =", new)[0], self.problems({old: new}))
         self.assertIn("ip.exempt_cidrs", self.problems({'"192.0.2.10/32"': '"192.0.2.10/24"'}))
+
+    def test_verify_does_not_hold_the_engine_for_long(self):
+        for old, new in (("attempts = 5", "attempts = 11"), ("interval_s = 1.0", "interval_s = 5.1")):
+            with self.subTest(new=new):
+                self.assertIn("verify.", self.problems({old: new}))
+        p = policy.load(self.write({"attempts = 5": "attempts = 10", "interval_s = 1.0": "interval_s = 5", "timeout_s = 2.0": "timeout_s = 10"}))
+        self.assertLess((p.verify_attempts - 1) * p.verify_interval_s + p.verify_attempts * p.api_timeout_s, p.stale_after.total_seconds())
 
     def test_most_blocks_the_acl_can_hold(self):
         self.assertEqual(policy.load(self.write({"max_active = 5 ": "max_active = 18 "})).ip_max_active, 18)

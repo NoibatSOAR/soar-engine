@@ -66,8 +66,8 @@ def _int(low: int, high: int) -> Callable[[object], str | None]:
     return lambda v: None if type(v) is int and low <= v <= high else f"{low}~{high}의 정수여야 함"
 
 
-def _seconds(v: object) -> str | None:
-    return None if type(v) in (int, float) and 0 < v <= 60 else "0보다 크고 60 이하인 수여야 함"
+def _seconds(high: int) -> Callable[[object], str | None]:
+    return lambda v: None if type(v) in (int, float) and 0 < v <= high else f"0보다 크고 {high} 이하인 수여야 함"
 
 
 def _text(v: object) -> str | None:
@@ -124,8 +124,9 @@ FIELDS = {
     "mode": _one_of(*MODES),
     "alerts.stale_after_s": _int(1, 86400),
     "alerts.notice_window_s": _int(1, 86400),
-    "verify.attempts": _int(1, 20),
-    "verify.interval_s": _seconds,
+    # 확인하는 동안에는 새 경보를 판단하지 못한다. 가장 길게 잡아도 경보가 오래된 것이 되는 5분(기본값)보다 짧아야 한다
+    "verify.attempts": _int(1, 10),
+    "verify.interval_s": _seconds(5),
     "ip.max_active": _int(1, 18),  # 네트워크 ACL의 규칙은 기본 20개까지고, 허용 규칙과 기본 거부 규칙이 둘을 쓴다
     "ip.exempt_cidrs": _list_of(str),
     "ip.nacl.acl_id": _like(r"acl-([0-9a-f]{8}|[0-9a-f]{17})", "acl-0123456789abcdef0"),
@@ -143,7 +144,7 @@ FIELDS = {
     "messenger.api.host": _host,
     "messenger.api.port": _int(1, 65535),
     "messenger.api.ca_file": _maybe_text,
-    "messenger.api.timeout_s": _seconds,
+    "messenger.api.timeout_s": _seconds(10),
     "messenger.screen_release.rule_id": _int(1, 999999),
     "release.warn_after_min": _int(1, 10080),
     "release.reasons": _reasons,
