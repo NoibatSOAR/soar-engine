@@ -56,10 +56,11 @@ DB에 넣은 다음에 파일을 지웁니다. 도중에 꺼졌다 켜져도 경
 | 관리자 화면에서 정지 해제 | 엔진이 정지한 계정이면 실제 상태를 읽어 풀려 있으면 조치 기록을 닫고 알림, 아직 걸려 있거나 읽지 못하면 닫지 않고 알림. 엔진이 정지한 계정이 아니면 기록 | `screen_release` |
 | 난 시각을 알 수 없음 | 알림 | `no_time` |
 | 5분이 지났거나 이번 테스트 실행 전에 난 경보 | 기록 | `stale` |
-| 정책에서 알림만 하기로 한 룰 | 알림 | `no_login`, `by_policy` |
+| 로그인하지 않은 접속, `messenger.notify_only_rules`에 넣은 메신저 룰 | 알림 | `no_login`, `by_policy` |
 | 대상이나 요청 식별자가 없음 | 알림 | `no_target`, `no_request_id` |
 | 그 대상을 마지막으로 풀기 전에 난 경보 | 기록 | `before_release` |
 | 웹 공격인데 5분 안에 서로 다른 요청이 3건이 안 됨 | 기록 | `below_repeat` |
+| `ip.waf.action`이나 `ip.admin_login.action`이 `"notify"`인 룰 | 알림 | `by_policy` |
 | 공인 IPv4 주소나 계정 이름이 아님 | 알림 | `bad_target` |
 | 예외 주소나 예외 계정 | 알림 | `exempt` |
 | 이미 조치한 대상 | 조치를 확인하기 전의 경보면 기록. 뒤의 경보면 실제 상태를 읽어 아직 걸려 있으면 알림, 풀려 있으면 조치 기록을 닫고 알림 | `already`, `still_after`, `released_outside`, `state_unreadable` |
