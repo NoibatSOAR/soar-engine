@@ -1,4 +1,4 @@
-"""메신저 계정의 조회, 정지, 확인, 해제. 메신저 서버의 엔진 전용 API(HTTPS)를 부른다.
+"""메신저 계정의 조회, 정지, 확인, 해제와 관제 방 알림. 메신저 서버의 엔진 전용 API(HTTPS)를 부른다.
 
 요청 하나에 연결 하나를 쓰고 다시 보내지 않는다. 다시 보내는 일은 엔진이 정한다.
 모듈의 약속(blocker.BlockModule)과 같은 모양이고, 계정에는 규칙 번호가 없어 rule_number는 쓰지 않는다.
@@ -9,6 +9,7 @@ import json
 import re
 import ssl
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from soar_engine.blocker import Result
@@ -21,7 +22,19 @@ MAX_BODY = 64 * 1024
 REFUSED = {400, 401, 403, 404, 405, 408, 409, 413, 415, 429, 431}
 REFUSED_503 = {"busy", "exempt_list_unavailable"}
 
+# 같은 알림을 다시 보내도 결과가 같은 거절. 알림의 이름이나 글이 틀렸다
+NEVER = {400, 409, 413}
+
 STATUSES, ROLES = {"active", "disabled", "pending"}, {"owner", "admin", "user"}
+
+
+@dataclass(frozen=True)
+class Posted:
+    """알림을 보낸 답. message_id가 없으면 올라갔는지 모르거나 거절된 것이다."""
+
+    message_id: int | None = None
+    error: str = ""
+    never: bool = False  # 다시 보내도 소용없는지
 
 
 class _NotSent(Exception):
@@ -71,6 +84,16 @@ class MessengerAccounts:
 
     def release(self, target: str, rule_number: int | None = None) -> Result:
         return self._change(target, "active")
+
+    def post(self, alert_id: str, text: str) -> Posted:
+        """관제 방에 알림 하나를 올린다. 같은 alert_id와 글을 다시 보내면 메신저는 올리지 않고 앞의 번호를 준다."""
+        try:
+            status, body, error = self._send("POST", "/engine/alert", {"alert_id": alert_id, "body": text})
+        except (_NotSent, _NoAnswer) as e:
+            return Posted(error=str(e))
+        if status == 200 and type(body.get("message_id")) is int:
+            return Posted(message_id=body["message_id"])
+        return Posted(error=error, never=status in NEVER)
 
     def _read(self, name: str) -> dict | Result:
         """계정의 상태, 역할, 로그인 수. 읽지 못하면 Result."""

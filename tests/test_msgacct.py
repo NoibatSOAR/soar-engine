@@ -14,7 +14,7 @@ from unittest import mock
 
 from soar_engine import engine, msgacct
 from soar_engine.blocker import Result
-from soar_engine.msgacct import MessengerAccounts
+from soar_engine.msgacct import MessengerAccounts, Posted
 from tests.test_policy import EXAMPLE, RESPOND
 
 TOKEN = "test-token"
@@ -140,6 +140,24 @@ class MsgacctTest(unittest.TestCase):
     def test_retry_after_is_kept_for_the_record(self):
         got = self.ask("block", 429, {"error": "rate_limited"}, ("Retry-After", "59"))
         self.assertEqual(got, Result("refused", error="429 rate_limited, 59초 뒤에 다시 받음"))
+
+    def test_post(self):
+        def post(*answer):
+            self.server.answer = answer
+            return self.api.post("n-1", "알림")
+
+        self.assertEqual(post(200, {"message_id": 7, "duplicate": True}), Posted(message_id=7))
+        method, path, auth, body = self.server.seen[0]
+        self.assertEqual((method, path, auth), ("POST", "/engine/alert", f"Bearer {TOKEN}"))
+        self.assertEqual(json.loads(body), {"alert_id": "n-1", "body": "알림"})
+        for code in (400, 409, 413):
+            self.assertTrue(post(code, {"error": "x"}).never)
+        for answer in ((401, {}), (404, {}), (429, {}), (500, b""), (503, {}), (200, {}), (200, {"message_id": True}),
+                       ("close", None), ("wait", None)):  # fmt: skip
+            with self.subTest(answer=answer):
+                got = post(*answer)
+                self.assertEqual((got.message_id, got.never), (None, False))
+                self.assertTrue(got.error)
 
     def test_not_connected(self):
         with socket.socket() as s:

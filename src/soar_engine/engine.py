@@ -1,4 +1,4 @@
-"""엔진의 반복. 0.5초마다 inbox를 확인해 경보를 저장하고, 정책이 있으면 판단하고 조치한다.
+"""엔진의 반복. 0.5초마다 inbox를 확인해 경보를 저장하고, 정책이 있으면 판단하고 조치하고 알린다.
 
 종료 코드: 0 정상, 1 DB나 inbox를 열지 못함(기다리면 풀릴 수 있음), 2 설정이 틀림(다시 켜도 같음).
 """
@@ -16,6 +16,7 @@ from pathlib import Path
 from soar_engine import msgacct, policy
 from soar_engine.blocker import BlockModule
 from soar_engine.ingest import Ingestor
+from soar_engine.notify import Notifier
 from soar_engine.playbook import Playbook
 from soar_engine.store import OPEN, Store, is_ours, stamp
 
@@ -39,16 +40,16 @@ class Stop:
             time.sleep(min(left, INTERVAL_S))
 
 
-def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop) -> None:
+def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop, notifier: Notifier | None = None) -> None:
     # 하나씩 따로 한다. inbox를 읽지 못해도 이미 저장한 경보는 오래되기 전에 판단해야 한다
-    parts = [ingestor.poll, playbook.step] if playbook else [ingestor.poll]
+    parts = [ingestor.poll, *([playbook.step] if playbook else []), *([notifier.step] if notifier else [])]
     while not stop.requested:
         wait = INTERVAL_S
         for part in parts:
             try:
                 part(lambda: stop.requested)
             except (sqlite3.Error, OSError) as e:
-                # 저장하지 못한 파일은 inbox에, 판단하지 못한 경보는 DB에 그대로 있으므로 기다렸다가 다시 한다
+                # 저장하지 못한 파일은 inbox에, 판단하지 못한 경보와 보내지 못한 알림은 DB에 있으므로 기다렸다가 다시 한다
                 log.error("저장하지 못함. %.0f초 뒤 다시 함: %s: %s", RETRY_S, type(e).__name__, e)
                 wait = RETRY_S
         stop.wait(wait)
@@ -128,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         ingestor = Ingestor(args.inbox, store)
         connect_left(store, rules, modules)
         playbook = Playbook(store, rules, modules) if rules else None
+        notifier = Notifier(store, modules.get("account"), rules.notice_window) if rules else None
         if playbook:
             store.note("engine_start", f"모드 {rules.mode}, 정책 {rules.version} ({rules.digest})")
     except (sqlite3.Error, OSError) as e:
@@ -140,12 +142,13 @@ def main(argv: list[str] | None = None) -> int:
             if playbook:
                 done = playbook.step()
                 log.info("판단 %d건: %s", done.total(), _summary(done))
+                log.info("알림 %d건 보냄", notifier.drain())
             return 0
         stop = Stop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, stop.request)
         log.info("시작: inbox %s, DB %s", args.inbox, args.db)
-        run(ingestor, playbook, stop)
+        run(ingestor, playbook, stop, notifier)
         log.info("종료")
         return 0
     except (sqlite3.Error, OSError) as e:

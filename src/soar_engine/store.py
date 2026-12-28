@@ -44,6 +44,14 @@ NOT_RELEASED = dict.fromkeys(("releasing_at", "release_from", "doing", *WHO))
 AT_SQL = "min(coalesce(occurred_at, alerted_at), coalesce(alerted_at, occurred_at))"
 _OPEN_SQL = ", ".join(f"'{s}'" for s in OPEN)
 
+UNSENT = "sent_at IS NULL AND skipped IS NULL"
+# 한 번에 묶어 보내는 알림의 이름. 묶지 않는 알림은 저마다 다르다. 반드시 알려야 하는 셋은 대상이 비어 있을 수 있어
+# 이유가 같으면 묶고, 나머지는 대상과 이유가 모두 같아야 묶는다
+BUNDLE = (
+    "CASE WHEN bundle = 0 THEN 'n ' || notice_id WHEN reason IN ('problem', 'error', 'bad_file') THEN reason"
+    " ELSE reason || ' ' || coalesce(target_type, '') || ' ' || coalesce(target_value, '') END"
+)
+
 SCHEMA = (
     """
 CREATE TABLE IF NOT EXISTS events (
@@ -149,9 +157,14 @@ CREATE TABLE IF NOT EXISTS notices (
     bundle       INTEGER NOT NULL,                    -- 같은 대상, 같은 이유끼리 묶어도 되면 1
     alert_id     TEXT,
     action_id    INTEGER,
-    sent_at      TEXT                                 -- 아직 보내지 않았으면 NULL
+    sent_as      TEXT,                                -- 메신저에 보낸 알림의 이름. 한 번에 묶어 보낸 줄은 모두 같다
+    sent_at      TEXT,                                -- 아직 보내지 않았으면 NULL
+    message_id   INTEGER,                             -- 관제 방의 메시지 번호
+    skipped      TEXT                                 -- 보내지 않기로 한 이유
 )
 """,
+    f"CREATE INDEX IF NOT EXISTS unsent_notices ON notices (notice_id) WHERE {UNSENT}",
+    f"CREATE INDEX IF NOT EXISTS notice_bundles ON notices ({BUNDLE}, sent_at)",
 )
 
 COLUMNS = (
@@ -373,7 +386,7 @@ class Store:
         """판단하지 않은 경보 수와 보내지 않은 알림 수."""
         return self.db.execute(
             "SELECT (SELECT count(*) FROM events) - (SELECT count(*) FROM decisions),"
-            " (SELECT count(*) FROM notices WHERE sent_at IS NULL)"
+            f" (SELECT count(*) FROM notices WHERE {UNSENT})"
         ).fetchone()
 
     def is_decided(self, alert_id: str) -> bool:
@@ -460,6 +473,51 @@ class Store:
 
     def _told(self, notice: dict) -> bool:
         return self._row("SELECT 1 FROM notices WHERE reason = :reason AND body = :body", notice) is not None
+
+    # ---- 알림 보내기
+    def next_notices(self, before: str) -> list[dict]:
+        """다음에 한 번에 보낼 알림들. 보낼 것이 없으면 빈 목록.
+
+        보내다가 끝나지 않은 것이 있으면 그것을 그대로 다시 준다. 같은 이름과 글로 보내야 메신저가 한 번만 올린다.
+        없으면 새로 고른다. 묶는 알림은 앞의 것을 before보다 늦게 보냈으면 아직 주지 않는다. 묶지 않는 것이 먼저다.
+        """
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            going = self._row(f"SELECT sent_as FROM notices WHERE {UNSENT} AND sent_as IS NOT NULL LIMIT 1")
+            if not going:
+                pick = self._row(
+                    f"SELECT {BUNDLE} AS name, max(notice_id) AS last FROM notices WHERE {UNSENT} GROUP BY name"
+                    f" HAVING coalesce((SELECT max(s.sent_at) FROM notices s WHERE {BUNDLE} = name), '') <= ?"
+                    " ORDER BY min(bundle), min(notice_id) LIMIT 1",
+                    (before,),
+                )
+                if not pick:
+                    return []
+                created = self._row("SELECT created_at FROM notices WHERE notice_id = ?", (pick["last"],))["created_at"]
+                # DB를 새로 만들면 번호가 1부터 다시 시작한다. 메신저가 앞의 알림과 섞지 않게 시각을 함께 쓴다
+                going = {"sent_as": f"n-{re.sub('[^0-9]', '', created[:23])}-{pick['last']}"}
+                self.db.execute(
+                    f"UPDATE notices SET sent_as = ? WHERE {UNSENT} AND {BUNDLE} = ?", (going["sent_as"], pick["name"])
+                )
+        return self._rows("SELECT * FROM notices WHERE sent_as = ? ORDER BY notice_id", (going["sent_as"],))
+
+    def close_notices(self, sent_as: str | None, message_id: int | None = None, skipped: str | None = None) -> int:
+        """보낸 알림을 끝낸다. skipped를 주면 보내지 않기로 한 것이다. sent_as가 None이면 밀린 알림 모두."""
+        with self.db:
+            return self.db.execute(
+                f"UPDATE notices SET sent_at = ?, message_id = ?, skipped = ? WHERE {UNSENT} AND (sent_as = ? OR ? IS NULL)",
+                (None if skipped else stamp(), message_id, skipped, sent_as, sent_as),
+            ).rowcount
+
+    def last_decision(self) -> int:
+        """마지막으로 저장한 판단의 순서."""
+        return self.db.execute("SELECT coalesce(max(rowid), 0) FROM decisions").fetchone()[0]
+
+    def count_stale(self, after: int) -> int:
+        """after 다음에 저장한 판단 가운데 오래되어 기록만 한 경보 수. 시각으로 세면 같은 순간의 것을 가르지 못한다."""
+        return self.db.execute(
+            "SELECT count(*) FROM decisions WHERE rowid > ? AND reason = 'stale'", (after,)
+        ).fetchone()[0]
 
     # ---- 해제. noibatctl release가 get_action, begin_release, release_answered, finish_release 순서로 부른다
     def get_action(self, ref: str) -> dict | None:
