@@ -55,6 +55,7 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("nacl2: 모르는 칸", self.problems({"[release]": "[nacl2]\nx = 1\n[release]"}))
         for old, new in {
             "max_active = 5 ": "max_active = true ",
+            "max_active = 5  ": "max_active = 19  ",
             "repeat_count = 3 ": 'repeat_count = "3" ',
             "attempts = 5": "attempts = 0",
             "interval_s = 1.0": "interval_s = nan",
@@ -65,6 +66,9 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertIn(re.split(" =", new)[0], self.problems({old: new}))
         self.assertIn("ip.exempt_cidrs", self.problems({'"192.0.2.10/32"': '"192.0.2.10/24"'}))
+
+    def test_most_blocks_the_acl_can_hold(self):
+        self.assertEqual(policy.load(self.write({"max_active = 5 ": "max_active = 18 "})).ip_max_active, 18)
 
     def test_names_that_match_no_account(self):
         for name in ("user1 ", "User1", ""):

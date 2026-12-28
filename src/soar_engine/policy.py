@@ -121,7 +121,7 @@ FIELDS = {
     "alerts.notice_window_s": _int(1, 86400),
     "verify.attempts": _int(1, 20),
     "verify.interval_s": _seconds,
-    "ip.max_active": _int(1, 41),
+    "ip.max_active": _int(1, 18),  # 네트워크 ACL의 규칙은 기본 20개까지고, 허용 규칙과 기본 거부 규칙이 둘을 쓴다
     "ip.exempt_cidrs": _list_of(str),
     "ip.nacl.acl_id": _maybe_text,
     "ip.nacl.region": _maybe_text,
