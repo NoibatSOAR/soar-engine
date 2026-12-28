@@ -10,6 +10,7 @@ judge는 계산만 한다. 경보, 정책, DB에서 읽은 기록, 지금 시각
 import ipaddress
 import logging
 import sqlite3
+import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -34,6 +35,7 @@ from soar_engine.store import (
 log = logging.getLogger("soar_engine.playbook")
 
 RELEASE_WAIT = timedelta(seconds=60)  # 해제 명령이 보통 이 안에 끝난다. 넘으면 도중에 꺼진 것으로 본다
+AGAIN_S = 60.0  # 결과 불명인 조치를 다시 읽는 간격
 
 
 REASONS = {
@@ -256,12 +258,16 @@ class Playbook:
         self.store, self.policy = store, policy
         self.modules = (modules or {}) if policy.mode == "respond" else {}
         self.run = store.start_run("첫 실행", only_first=True)
+        self._not_before: dict[int, float] = {}  # 조치 번호마다 다시 볼 때(time.monotonic). 껐다 켜면 처음부터 센다
 
     def step(self, stopping: Callable[[], bool] = lambda: False) -> Counter:
         """아직 판단하지 않은 경보를 저장한 순서대로 모두 판단한다. DB 오류는 그대로 올린다."""
         done: Counter = Counter()
         self.recover()
-        while not stopping() and (event := self.store.next_event()):
+        while not stopping():
+            self.upkeep()  # 경보가 많이 쌓여 있어도 밀리지 않게 사이사이에 한다
+            if not (event := self.store.next_event()):
+                break
             result = self.handle(event)
             if result[0] != "again":
                 done[result] += 1
@@ -388,6 +394,25 @@ class Playbook:
                     continue
             log.warning("끝나지 않은 조치를 확인함: A-%d, %s", a["action_id"], a["state"])
             self.settle(a, self.policy.verify_attempts)
+
+    def upkeep(self) -> None:
+        """결과 불명인 조치를 1분마다 다시 읽는다. 두면 새 경보가 올 때까지 확정되지 않고 상한의 자리를 차지한다.
+
+        한 번에 하나만 한다. 읽는 데 몇 초가 걸릴 수 있어, 여럿을 이어서 하면 그동안 새 경보를 판단하지 못한다.
+        """
+        now, waiting, due = time.monotonic(), {}, None
+        for a in self.store.actions_in("unknown") if self.modules else []:
+            if a["target_type"] not in self.modules:
+                continue
+            waiting[a["action_id"]] = at = self._not_before.get(a["action_id"], now + AGAIN_S)
+            if at <= now and not due:
+                due = a
+        self._not_before = waiting
+        if due:
+            try:
+                self.settle(due, 1)
+            finally:
+                waiting[due["action_id"]] = time.monotonic() + AGAIN_S
 
     def confirm(self, a: dict) -> str:
         """조치됨으로 적힌 조치가 실제로 걸려 있는지 읽는다. 풀려 있으면 기록을 닫고 알린다. 다시 걸지 않는다.

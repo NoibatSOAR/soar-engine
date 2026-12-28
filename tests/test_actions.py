@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest import mock
 
-from soar_engine import blocker, store
+from soar_engine import blocker, playbook, store
 from soar_engine.blocker import Result, verify
 from soar_engine.playbook import Playbook
 from soar_engine.store import KST, stamp
@@ -62,6 +62,9 @@ class ActBase(Base):
         patch = mock.patch.object(blocker.time, "sleep")
         self.sleep = patch.start()
         self.addCleanup(patch.stop)
+        patch = mock.patch.object(playbook.time, "monotonic", return_value=1000.0)
+        self.clock = patch.start()
+        self.addCleanup(patch.stop)
 
     def restart(self):
         self.book = Playbook(self.store, self.policy, {"ip": self.ip, "account": self.account})
@@ -83,6 +86,10 @@ class ActBase(Base):
             self.store.db.execute(
                 "UPDATE actions SET requested_at = ?, releasing_at = iif(doing = 'release', ?, releasing_at)", (old, old)
             )
+
+    def pass_time(self, seconds):
+        """엔진이 다시 보는 간격을 재는 시계를 앞으로 돌린다."""
+        self.clock.return_value += seconds
 
     def suspend(self, user="user1", at=None):
         """지금 난 경보로 계정을 정지한다."""
@@ -350,6 +357,68 @@ class ActTest(ActBase):
         a = self.action()
         self.assertEqual((a["state"], a["effect_at"]), ("active", a["confirmed_at"]))
         self.assertEqual(self.suspend(at=datetime.now(KST) + timedelta(seconds=1)), ("notify", "still_after"))
+
+
+class UpkeepTest(ActBase):
+    """새 경보가 없어도 엔진이 스스로 하는 일."""
+
+    def unsure(self, *targets):
+        """막았으나 확인하지 못한 주소들."""
+        for target in targets:
+            self.ip.answers["check"] = [Result("unreadable", error="RequestLimitExceeded")] * 5
+            self.judge("100150", target, datetime.now(KST))
+        self.assertEqual({a["state"] for a in self.rows("actions")}, {"unknown"})
+        self.waited()
+        self.log.clear()
+
+    def test_unknown_is_read_every_minute(self):
+        self.unsure(IP)
+        self.ip.answers["check"] = [Result("unreadable")]
+        self.book.step()
+        self.pass_time(59)
+        self.book.step()
+        self.assertEqual(self.log, [])
+        self.pass_time(1)
+        self.book.step()
+        self.book.step()
+        self.assertEqual((self.log, self.action()["state"]), (["check"], "unknown"))
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.log, self.action()["state"]), (["check", "check"], "active"))
+        self.pass_time(600)
+        self.book.step()
+        self.assertEqual(len(self.log), 2)  # 확정한 뒤에는 읽지 않는다
+
+    def test_slot_is_free_again_when_it_was_not_blocked(self):
+        """결과 불명이 상한을 채워 새 주소를 막지 못하는 일이 사람 없이 풀린다."""
+        self.unsure(*(f"8.8.8.{i}" for i in range(5)))
+        self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
+        self.ip.on.clear()
+        self.book.step()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual(self.log, ["check"])  # 한 번에 하나만 읽어 새 경보를 오래 세워 두지 않는다
+        self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("act", "rule"))
+
+    def test_done_between_waiting_alerts(self):
+        self.unsure(IP)
+        self.book.step()
+        self.pass_time(60)
+        for i in range(2):
+            self.add("999999", None, datetime.now(KST))
+        states = []
+        real = self.book.handle
+        with mock.patch.object(self.book, "handle", lambda e: states.append(self.action()["state"]) or real(e)):
+            self.book.step()
+        self.assertEqual(states, ["active"] * 2)
+
+    def test_nothing_is_read_without_a_module(self):
+        self.unsure(IP)
+        self.book = Playbook(self.store, self.policy, {"account": self.account})
+        for _ in range(3):
+            self.book.step()
+            self.pass_time(60)
+        self.assertEqual((self.log, self.action()["state"]), ([], "unknown"))
 
 
 class AlreadyTest(ActBase):
