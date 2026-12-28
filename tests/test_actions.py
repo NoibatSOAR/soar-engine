@@ -135,7 +135,7 @@ class ActTest(ActBase):
             (Result("새 값"), ("notify", "lookup_failed")),
         ]):  # fmt: skip
             self.account.answers["lookup"] = [answer]
-            with self.subTest(answer=answer), mock.patch.object(blocker.log, "exception"):
+            with self.subTest(answer=answer), mock.patch.object(blocker.log, "error"):
                 self.assertEqual(self.suspend(f"user{i}"), want)
         self.ip.answers["lookup"] = [Result("no_free_number"), Result("not_blocked")]
         self.assertEqual(self.judge("100150", IP, datetime.now(KST)), ("notify", "no_free_number"))
@@ -257,6 +257,22 @@ class ActTest(ActBase):
             self.suspend()
         self.assertEqual((self.action()["state"], self.log.count("block")), ("active", 1))
 
+    def test_message_of_an_exception_is_not_kept(self):
+        """예외의 글에 계정 ID 같은 값이 있을 수 있다. 종류와 모듈의 줄 번호만 남긴다."""
+        secret = "arn:aws:iam::111122223333:user/engine"
+
+        def denied():
+            json.loads(secret)  # 라이브러리 안에서 나는 예외
+
+        for broken in (denied, PermissionError(secret)):
+            self.ip.answers["lookup"] = [broken]
+            with self.subTest(broken=broken), self.assertLogs("soar_engine.blocker", "ERROR") as logs:
+                self.assertEqual(self.judge("100150", IP, datetime.now(KST)), ("notify", "lookup_failed"))
+                self.assertRegex(logs.output[0], r"(JSONDecodeError|PermissionError) \(test_actions\.py:\d+\)$")
+                self.assertIsNone(logs.records[0].exc_info)
+        self.assertEqual(self.last("decisions")["detail"], "PermissionError")
+        self.assertNotIn(secret, "\n".join(self.store.db.iterdump()))
+
     def test_confirmed_late(self):
         self.account.answers["check"] = [Result("absent"), Result("unreadable"), Result("present", cleared=False)]
         self.suspend()
@@ -281,7 +297,7 @@ class ActTest(ActBase):
     def test_not_confirmed(self):
         for i, answer in enumerate((Result("absent"), Result("unreadable", error="시간 초과"), OSError("버그"))):
             self.account.answers["check"] = [answer] * 5
-            with self.subTest(answer=answer), mock.patch.object(blocker.log, "exception"):
+            with self.subTest(answer=answer), mock.patch.object(blocker.log, "error"):
                 self.suspend(f"user{i}")
                 self.assertEqual((self.action()["state"], self.action()["doing"]), ("unknown", "block"))
                 self.assertIn("[결과 불명]", self.last("notices")["body"])

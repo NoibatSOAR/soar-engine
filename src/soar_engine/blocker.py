@@ -9,9 +9,11 @@
 
 import logging
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from pathlib import Path
 from typing import Protocol
 
 log = logging.getLogger("soar_engine.blocker")
@@ -50,12 +52,23 @@ class BlockModule(Protocol):
 
 
 def call(function: Callable[..., Result], *args: object, broken: str) -> Result:
-    """모듈의 함수를 부른다. 약속과 달리 예외가 나면 broken 상태로 바꿔, 엔진이 멈추지 않게 한다."""
+    """모듈의 함수를 부른다. 약속과 달리 예외가 나면 broken 상태로 바꿔, 엔진이 멈추지 않게 한다.
+
+    예외의 글은 로그와 DB에 남기지 않는다. AWS의 권한 오류에는 계정 ID가 든 ARN이 들어 있다.
+    """
     try:
         return function(*args)
     except Exception as e:
-        log.exception("차단 모듈에서 예외가 남")
-        return Result(broken, error=f"{type(e).__name__}: {e}"[:200])
+        name = type(e).__name__
+        log.error("차단 모듈에서 예외가 남: %s (%s)", name, _where(e))
+        return Result(broken, error=name)
+
+
+def _where(e: Exception) -> str:
+    """예외가 난 모듈의 파일 이름과 줄 번호. 모듈이 부른 라이브러리 안에서 났으면 그것을 부른 줄이다."""
+    frames = traceback.extract_tb(e.__traceback__)
+    mine = [f for f in frames[1:] if f.filename == frames[1].filename] or frames
+    return f"{Path(mine[-1].filename).name}:{mine[-1].lineno}"
 
 
 def verify(
