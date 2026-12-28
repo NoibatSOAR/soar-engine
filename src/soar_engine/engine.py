@@ -17,7 +17,7 @@ from soar_engine import msgacct, policy
 from soar_engine.blocker import BlockModule
 from soar_engine.ingest import Ingestor
 from soar_engine.playbook import Playbook
-from soar_engine.store import Store, is_ours
+from soar_engine.store import OPEN, Store, is_ours, stamp
 
 log = logging.getLogger("soar_engine")
 INTERVAL_S = 0.5
@@ -75,6 +75,23 @@ def connect(rules: policy.Policy, kinds: set[str]) -> dict[str, BlockModule]:
     return modules
 
 
+def connect_left(store: Store, rules: policy.Policy | None, modules: dict[str, BlockModule]) -> None:
+    """막아 둔 IP가 남아 있는데 IP를 막지 않는 설정으로 켰으면, 풀 수 있게 IP 모듈도 준비한다. 못 하면 사람에게 알린다."""
+    left = [a for a in store.actions_in(*OPEN) if a["target_type"] == "ip"]
+    if not left or "ip" in modules:
+        return
+    if rules and rules.mode == "respond" and rules.acl_id and rules.region:
+        try:
+            modules |= connect(rules, {"ip"})
+            return
+        except policy.PolicyError as e:
+            log.error("남은 IP 차단을 풀 준비를 하지 못함: %s", e)
+    names = ", ".join(f"A-{a['action_id']} {a['target_value']}" for a in left)
+    body = f"[알림] 엔진이 막아 둔 IP {len(left)}개를 지금 설정으로는 엔진이 풀지 못합니다. 사람이 풀어야 합니다: {names}"
+    log.warning("%s", body)
+    store.add_notice({"created_at": stamp(), "reason": "not_released", "body": body, "bundle": 0}, once=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="soar-engine", description="Wazuh 경보 파일을 받아 저장하고 판단한다")
     p.add_argument("--inbox", type=Path, help="경보 파일이 놓이는 폴더")
@@ -109,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         store = Store(args.db)
         ingestor = Ingestor(args.inbox, store)
+        connect_left(store, rules, modules)
         playbook = Playbook(store, rules, modules) if rules else None
         if playbook:
             store.note("engine_start", f"모드 {rules.mode}, 정책 {rules.version} ({rules.digest})")

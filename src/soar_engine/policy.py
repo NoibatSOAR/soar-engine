@@ -38,6 +38,7 @@ class Policy:
     verify_attempts: int
     verify_interval_s: float
     ip_max_active: int
+    ip_release_after: timedelta
     exempt_nets: tuple
     acl_id: str
     region: str
@@ -129,6 +130,7 @@ FIELDS = {
     "verify.attempts": _int(1, 10),
     "verify.interval_s": _seconds(5),
     "ip.max_active": _int(1, 18),  # 네트워크 ACL의 규칙은 기본 20개까지고, 허용 규칙과 기본 거부 규칙이 둘을 쓴다
+    "ip.release_after_min": _int(1, 10080),
     "ip.exempt_cidrs": _list_of(str),
     "ip.nacl.acl_id": _like(r"acl-([0-9a-f]{8}|[0-9a-f]{17})", "acl-0123456789abcdef0"),
     "ip.nacl.region": _like(r"[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}", "ap-northeast-2"),
@@ -196,6 +198,7 @@ def load(path: Path, mode: str | None = None) -> Policy:
         verify_attempts=values["verify.attempts"],
         verify_interval_s=values["verify.interval_s"],
         ip_max_active=values["ip.max_active"],
+        ip_release_after=timedelta(minutes=values["ip.release_after_min"]),
         exempt_nets=tuple(nets),
         acl_id=values["ip.nacl.acl_id"],
         region=values["ip.nacl.region"],

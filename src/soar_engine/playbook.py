@@ -35,7 +35,7 @@ from soar_engine.store import (
 log = logging.getLogger("soar_engine.playbook")
 
 RELEASE_WAIT = timedelta(seconds=60)  # 해제 명령이 보통 이 안에 끝난다. 넘으면 도중에 꺼진 것으로 본다
-AGAIN_S = 60.0  # 결과 불명인 조치를 다시 읽는 간격
+AGAIN_S = 60.0  # 결과 불명인 조치를 다시 읽거나, 풀지 못한 IP를 다시 푸는 간격
 
 
 REASONS = {
@@ -398,23 +398,44 @@ class Playbook:
             self.settle(a, self.policy.verify_attempts)
 
     def upkeep(self) -> None:
-        """결과 불명인 조치를 1분마다 다시 읽는다. 두면 새 경보가 올 때까지 확정되지 않고 상한의 자리를 차지한다.
+        """시간이 된 IP 차단을 풀고, 결과 불명인 조치를 다시 읽는다. 같은 조치는 1분에 한 번만 다룬다.
 
-        한 번에 하나만 한다. 읽는 데 몇 초가 걸릴 수 있어, 여럿을 이어서 하면 그동안 새 경보를 판단하지 못한다.
+        결과 불명을 두면 새 경보가 올 때까지 확정되지 않고 상한의 자리를 차지한다.
+        한 번에 하나만 한다. 몇 초가 걸릴 수 있어, 여럿을 이어서 하면 그동안 새 경보를 판단하지 못한다.
         """
         now, waiting, due = time.monotonic(), {}, None
-        for a in self.store.actions_in("unknown") if self.modules else []:
-            if a["target_type"] not in self.modules:
+        for a in self.store.actions_in("active", "unknown") if self.modules else []:
+            if a["target_type"] not in self.modules or a["state"] == "active" and not self._expired(a):
                 continue
-            waiting[a["action_id"]] = at = self._not_before.get(a["action_id"], now + AGAIN_S)
+            first = now if a["state"] == "active" else now + AGAIN_S  # 결과 불명은 방금 끝까지 읽어 본 것이다
+            waiting[a["action_id"]] = at = self._not_before.get(a["action_id"], first)
             if at <= now and not due:
                 due = a
         self._not_before = waiting
         if due:
             try:
-                self.settle(due, 1)
+                if due["state"] == "active":
+                    self._release_expired(due)
+                else:
+                    self.settle(due, 1)
             finally:
                 waiting[due["action_id"]] = time.monotonic() + AGAIN_S
+
+    def _expired(self, a: dict) -> bool:
+        held = datetime.now().astimezone() - _time(a["confirmed_at"])
+        return a["target_type"] == "ip" and held >= self.policy.ip_release_after
+
+    def _release_expired(self, a: dict) -> None:
+        """막아 두는 시간이 지난 IP를 푼다. 답을 모르면 다시 요청하지 않고, 읽어서 걸려 있는 것을 본 다음에만 다시 푼다."""
+        a = self.store.begin_release(f"A-{a['action_id']}", "engine", "expired", path="expired")
+        if not a:  # 사람이 먼저 풀기 시작했다
+            return
+        module, rules, where = self.modules["ip"], self.policy, (a["target_value"], a["rule_number"])
+        sent, found = call(module.release, *where, broken="no_answer"), None
+        a = self.store.release_answered(a, sent)
+        if sent.status in ("accepted", "no_answer"):
+            found = verify(module, *where, "absent", rules.verify_attempts, rules.verify_interval_s)
+        self.store.finish_release(a, sent, found)
 
     def confirm(self, a: dict) -> str:
         """조치됨으로 적힌 조치가 실제로 걸려 있는지 읽는다. 풀려 있으면 기록을 닫고 알린다. 다시 걸지 않는다.
@@ -515,6 +536,9 @@ class Playbook:
         # 걸린 조치를 먼저 읽는다. 뒤에 읽으면 그 사이에 풀렸을 때 푼 시각을 모르는 채 앞선 경보로 다시 조치한다
         found = self.store.open_action(kind, target)
         released = self.store.last_release(kind, target, stamp(now))
+        would = self.store.would_action(run_id, kind, target) if observe else None
+        if would and kind == "ip" and (ends := _time(would["planned_at"]) + self.policy.ip_release_after) <= now:
+            would, released = None, max(released or "", stamp(ends))  # 실제로 막았다면 이때 풀었을 것이다
         requests, screen = [], event["kind"] == "screen_release"
         # 오래된 경보는 judge가 먼저 거르므로 세지 않는다. 꺼져 있던 동안 쌓인 수만 건에서 새 경보가 밀리지 않게 한다
         if event["kind"] == "waf" and at and at >= start and now - at <= self.policy.stale_after:
@@ -525,8 +549,8 @@ class Playbook:
             requests=requests,
             open=found,
             closed_unseen=self.store.closed_unseen(kind, target, stamp(at)) if screen and at else None,
-            would=self.store.would_action(run_id, kind, target) if observe else None,
-            blocked_ips=self.store.count_ip(run_id if observe else None),
+            would=would,
+            blocked_ips=self.store.count_ip(run_id if observe else None, stamp(now - self.policy.ip_release_after)),
             suspended=frozenset(self.store.suspended_since(stamp(now - self.policy.suspend_window), count_would=observe)),
         )
 

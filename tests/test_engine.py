@@ -1,0 +1,70 @@
+"""켤 때 하는 일. 막아 둔 IP가 남아 있는데 설정이 바뀐 경우를 본다."""
+
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+from soar_engine import engine, policy
+from soar_engine.store import Store, stamp
+
+EXAMPLE = Path(__file__).parents[1] / "policy.example.toml"
+ACL = {"acl_id": "acl-0123456789abcdef0", "region": "ap-northeast-2"}
+
+
+class LeftTest(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.store.start_run("1차")
+        self.rules = replace(policy.load(EXAMPLE), mode="respond", waf_action="notify", admin_login_action="notify", **ACL)
+        patch = mock.patch.object(engine.importlib, "import_module")
+        self.load = patch.start()
+        self.addCleanup(patch.stop)
+
+    def put(self, state="active", target="8.8.8.8", kind="ip"):
+        with self.store.db:
+            self.store._insert("actions", {
+                "run_id": 1, "target_type": kind, "target_value": target, "state": state,
+                "alert_ids": "[]", "requested_by": "engine", "planned_at": stamp(),
+            })  # fmt: skip
+
+    def left(self, rules):
+        modules = {}
+        engine.connect_left(self.store, rules, modules)
+        return modules, [n["body"] for n in self.store._rows("SELECT * FROM notices")]
+
+    def test_module_is_loaded_to_release_what_is_left(self):
+        self.put()
+        self.assertEqual(self.left(self.rules), ({"ip": self.load.return_value.connect.return_value}, []))
+
+    def test_nothing_left(self):
+        self.put("released")
+        self.put("would_act")
+        self.put(target="user1", kind="account")
+        self.assertEqual(self.left(self.rules), ({}, []))
+        self.load.assert_not_called()
+
+    def test_person_is_told_when_the_engine_cannot_release(self):
+        self.put()
+        self.load.side_effect = ImportError("boto3")
+        for rules in (None, replace(self.rules, mode="observe"), replace(self.rules, acl_id=""), self.rules):
+            with self.subTest(rules=rules), self.assertLogs("soar_engine", "WARNING"):
+                modules, told = self.left(rules)
+                self.assertEqual((modules, len(told)), ({}, 1))  # 켤 때마다 같은 알림을 늘리지 않는다
+                self.assertIn("A-1 8.8.8.8", told[0])
+        self.load.assert_called_once()  # 관찰 모드이거나 ACL을 적지 않았으면 준비해 보지도 않는다
+
+    def test_engine_starts_anyway(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "engine.db"
+            self.put()
+            self.store.db.execute("VACUUM INTO ?", (str(db),))
+            with self.assertLogs("soar_engine", "INFO") as logs:
+                self.assertEqual(engine.main(["--inbox", tmp, "--db", str(db), "--policy", str(EXAMPLE), "--once"]), 0)
+            self.assertIn("사람이 풀어야 합니다", "\n".join(logs.output))
+
+
+if __name__ == "__main__":
+    unittest.main()

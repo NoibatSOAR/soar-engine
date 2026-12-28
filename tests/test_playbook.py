@@ -236,6 +236,31 @@ class JudgeTest(Base):
         self.assertEqual(self.judge("102002", "user9", sec(899)), ("notify", "limit"))
         self.assertEqual(self.judge("102002", "user9", sec(900)), ("would_act", "rule"))
 
+    def test_observed_block_ends_like_a_real_one(self):
+        """관찰 모드의 "막았을 것"도 15분 뒤에는 풀렸을 것으로 본다. 대응 모드와 같은 답이 나와야 한다."""
+        for i in range(5):
+            self.judge("100150", f"8.8.8.{i}", sec(i))
+        self.assertEqual(self.judge("100150", "8.8.8.0", sec(899)), ("record", "already"))
+        self.assertEqual(self.judge("100150", IP2, sec(899)), ("notify", "limit"))
+        self.assertEqual(self.judge("100150", IP2, sec(900)), ("would_act", "rule"))  # 첫 번째 주소의 자리
+        self.assertEqual(self.judge("100150", "8.8.8.0", sec(899.5), sec(900.5)), ("record", "before_release"))
+        self.assertEqual(self.judge("100150", "8.8.8.0", sec(900.5)), ("notify", "limit"))
+        self.assertEqual(self.judge("100150", "8.8.8.0", sec(901)), ("would_act", "rule"))  # 두 번째 주소의 자리
+        self.assertEqual(len(self.rows("actions", where="target_value = '8.8.8.0'")), 2)
+
+    def test_requests_during_an_observed_block_are_not_counted(self):
+        self.judge("100150", IP, T0)
+        for s in (890, 895):
+            self.judge("100001", IP, sec(s))
+        for s in (901, 902):
+            self.assertEqual(self.judge("100001", IP, sec(s)), ("record", "below_repeat"))
+        self.assertEqual(self.judge("100001", IP, sec(903)), ("would_act", "repeat"))
+        self.assertEqual(self.judge("100150", IP, sec(1803)), ("would_act", "rule"))  # 딱 15분이 된 때부터 다시 막는다
+
+    def test_observed_suspension_does_not_end(self):
+        self.judge("102002", "user1", T0)
+        self.assertEqual(self.judge("102002", "user1", sec(9000)), ("record", "already"))
+
     def test_same_address_is_one_even_after_changing_mode(self):
         """관찰하다가 대응으로 바꿔 막은 주소를 다시 관찰 모드에서 두 번 세지 않는다."""
         self.put_action("would_act", "8.8.8.0")

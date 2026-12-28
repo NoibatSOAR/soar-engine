@@ -434,6 +434,186 @@ class UpkeepTest(ActBase):
         self.assertEqual((self.log, self.action()["state"]), ([], "unknown"))
 
 
+class ExpireTest(ActBase):
+    """막아 둔 IP를 시간이 되면 엔진이 푼다. 계정은 풀지 않는다."""
+
+    def blocked(self, *targets, minutes=15, **fields):
+        """minutes분 전에 막은 것을 확인한 주소들."""
+        for n, target in enumerate(targets, 10):
+            at = datetime.now(KST) - timedelta(minutes=minutes)
+            self.put_action("active", target, at=at, rule_number=n, accepted_at=stamp(at), **fields)
+            self.ip.on[target] = n
+
+    def told(self, reason):
+        return [n["body"] for n in self.rows("notices", where=f"reason = '{reason}'")]
+
+    def test_released_after_15_minutes(self):
+        self.blocked(IP, minutes=14.9)
+        self.book.step()
+        self.assertEqual((self.log, self.action()["state"]), ([], "active"))
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET confirmed_at = ?", (stamp(datetime.now(KST) - timedelta(minutes=15)),))
+        self.book.step()
+        a = self.action()
+        self.assertEqual((self.log, self.ip.on), (["release", "check"], {}))
+        self.assertEqual((a["state"], a["release_path"], a["released_by"]), ("released", "expired", "engine"))
+        self.assertEqual(self.told("released"), [f"[풀림] {IP} 차단 해제를 확인했습니다. 막아 두는 시간이 지나 엔진이 풀었습니다. (A-1, 규칙 10번)"])
+        self.assertEqual(self.states(), ["releasing", "released"])
+
+    def test_accounts_are_released_only_by_people(self):
+        at = datetime.now(KST) - timedelta(days=1)
+        self.put_action("active", "user1", "account", at=at)
+        self.account.on["user1"] = None
+        self.book.step()
+        self.assertEqual((self.log, self.action()["state"]), ([], "active"))
+
+    def test_slots_come_back_one_at_a_time(self):
+        self.blocked(*(f"8.8.8.{i}" for i in range(5)))
+        self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
+        self.book.step()
+        self.assertEqual(self.log.count("release"), 1)  # 여럿을 이어서 풀면 그동안 새 경보를 판단하지 못한다
+        self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("act", "rule"))
+        for _ in range(4):
+            self.book.step()
+        self.assertEqual(self.ip.on, {IP2: 10})
+
+    def test_attack_that_goes_on_is_blocked_again(self):
+        self.blocked(IP)
+        early = self.add("100150", IP, datetime.now(KST) - timedelta(seconds=1))
+        self.book.upkeep()
+        self.assertEqual(self.book.handle(early), ("record", "before_release"))
+        self.assertEqual(self.judge("100150", IP, datetime.now(KST)), ("act", "rule"))
+        self.assertIn("해제 후 재발", self.told("active")[0])
+
+    def test_refused_release_is_tried_every_minute_and_told_once(self):
+        self.blocked(IP)
+        self.ip.answers["release"] = [Result("refused", error="UnauthorizedOperation")] * 3
+        for _ in range(100):  # 엔진이 50초 동안 도는 횟수
+            self.book.step()
+        self.assertEqual((self.log, self.action()["state"]), (["release"], "active"))
+        for _ in range(2):
+            self.pass_time(60)
+            self.book.step()
+        self.assertEqual(self.log, ["release"] * 3)
+        self.assertEqual(len(self.told("release_failed")), 1)
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.ip.on), ("released", {}))
+
+    def test_another_block_is_released_while_one_is_refused(self):
+        self.blocked(IP, IP2)
+        self.ip.answers["release"] = [Result("refused", error="x")]
+        self.book.step()
+        self.book.step()
+        self.assertEqual(self.ip.on, {IP: 10})
+
+    def test_failure_told_to_the_person_who_released(self):
+        """엔진이 이미 알린 실패라도, 사람이 푼 것의 실패는 다시 알린다."""
+        self.blocked(IP)
+        self.ip.answers["release"] = [Result("refused", error="x")]
+        self.book.step()
+        a = self.store.begin_release("A-1", "팀원", "test")
+        self.store.finish_release(a, Result("refused", error="x"))
+        self.assertEqual(len(self.told("release_failed")), 2)
+
+    def test_no_answer_is_read_before_asking_again(self):
+        """해제의 답을 못 받으면 다시 요청하지 않는다. 아직 걸려 있는 것을 읽은 다음에만 다시 요청한다."""
+        self.blocked(IP)
+        self.ip.answers["release"] = [Result("no_answer", error="ReadTimeout")]
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log), ("unknown", ["release"] + ["check"] * 5))
+        self.log.clear()
+        self.waited()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log), ("active", ["check"]))
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.ip.on), ("released", {}))
+
+    def test_released_without_an_answer(self):
+        self.blocked(IP)
+
+        def lost():
+            self.ip.on.clear()
+            return Result("no_answer", error="ReadTimeout")
+
+        self.ip.answers["release"] = [lost]
+        self.book.step()
+        self.waited()
+        self.pass_time(60)
+        self.book.step()
+        a = self.action()
+        self.assertEqual((a["state"], a["release_path"], self.log.count("release")), ("released", "expired", 1))
+
+    def test_unknown_block_is_released_too(self):
+        self.blocked(IP, minutes=60, doing="block")
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET state = 'unknown', confirmed_at = NULL")
+        self.book.step()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual(self.action()["state"], "active")  # 이때부터 15분을 센다
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET confirmed_at = ?", (stamp(datetime.now(KST) - timedelta(minutes=15)),))
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.ip.on), ("released", {}))
+
+    def test_rule_that_is_not_ours_is_left(self):
+        """그 번호에 다른 규칙이 있으면 지우지 않고, 엔진 밖에서 풀린 것으로 닫는다."""
+        self.blocked(IP)
+        self.ip.on = {IP2: 10}
+        self.ip.answers["release"] = [Result("mismatch")]
+        self.book.step()
+        self.pass_time(60)
+        self.waited()
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.action()["release_path"], self.ip.on), ("released", "outside", {IP2: 10}))
+
+    def test_already_removed_by_someone(self):
+        self.blocked(IP)
+        self.ip.on.clear()
+        self.ip.answers["release"] = [Result("already_absent")]
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.action()["release_path"]), ("released", "outside"))
+        self.assertIn("엔진이(가) 풀기 전에", self.told("released_outside")[0])
+
+    def test_person_is_releasing_it_now(self):
+        self.blocked(IP)
+        real = self.store.begin_release
+
+        def raced(*args, **more):
+            real("A-1", "팀원", "test")
+            return real(*args, **more)
+
+        with mock.patch.object(self.store, "begin_release", raced):
+            self.book.step()
+        self.assertEqual((self.log, self.action()["released_by"]), ([], "팀원"))
+
+    def test_stopped_while_releasing(self):
+        """푸는 도중에 꺼졌으면, 다시 켜진 엔진이 읽어서 확정한다."""
+        self.blocked(IP)
+        self.ip.answers["release"] = [KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            self.book.step()
+        self.assertEqual(self.action()["state"], "releasing")
+        self.ip.on.clear()
+        self.waited()
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET releasing_at = ?", (stamp(datetime.now(KST) - timedelta(minutes=2)),))
+        self.restart()
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log), ("released", ["release", "check"]))
+
+    def test_new_time_applies_to_what_is_already_blocked(self):
+        self.blocked(IP, minutes=20)
+        self.policy = replace(self.policy, ip_release_after=timedelta(minutes=30))
+        self.restart()
+        self.book.step()
+        self.assertEqual(self.log, [])
+
+
 class AlreadyTest(ActBase):
     """이미 조치한 대상. 조치를 확인한 시각과 경보가 난 시각을 견준다."""
 

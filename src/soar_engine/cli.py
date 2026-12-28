@@ -164,9 +164,10 @@ def _status(args: argparse.Namespace) -> None:
             print("걸려 있는 조치 없음")
             return
         warn = rules.warn_after if rules else timedelta(minutes=30)
+        warns = {"account": warn, "ip": max(warn, rules.ip_release_after) if rules else warn}  # IP는 엔진이 풀 때까지 정상이다
         now = datetime.now(KST)  # 읽는 데 걸린 시간까지 넣는다. 앞에서 재면 방금 확인한 조치가 음수로 나온다
         print()
-        print_table(("조치", "대상", "상태", "규칙", "경과", "비고"), [_line(a, now, warn, notes) for a in rows])
+        print_table(("조치", "대상", "상태", "규칙", "경과", "비고"), [_line(a, now, warns[a["target_type"]], notes) for a in rows])
     finally:
         store.close()
 

@@ -44,6 +44,7 @@ class PolicyTest(unittest.TestCase):
         p = policy.load(EXAMPLE)
         self.assertEqual((p.mode, p.repeat_count, p.repeat_window), ("observe", 3, timedelta(minutes=5)))
         self.assertEqual((p.ip_max_active, p.max_suspend, p.suspend_window), (5, 3, timedelta(minutes=15)))
+        self.assertEqual(p.ip_release_after, timedelta(minutes=15))
         self.assertEqual(p.notify_only_rules, {"102001"})
         self.assertRegex(p.digest, r"^[0-9a-f]{12}$")
 
@@ -56,6 +57,7 @@ class PolicyTest(unittest.TestCase):
         for old, new in {
             "max_active = 5 ": "max_active = true ",
             "max_active = 5  ": "max_active = 19  ",
+            "release_after_min = 15 ": "release_after_min = 0 ",
             "repeat_count = 3 ": 'repeat_count = "3" ',
             "attempts = 5": "attempts = 0",
             "interval_s = 1.0": "interval_s = nan",

@@ -180,6 +180,10 @@ class LiveTest(CommandBase):
         self.put("active", "8.8.8.8", 12, target_type="ip", rule_number=20)
         self.put("failed", "user2", error="429")
         self.put("would_act", "user3")
+        text = self.policy.read_text(encoding="utf-8")
+        self.policy.write_text(text.replace("release_after_min = 15 ", "release_after_min = 60 "), encoding="utf-8")
+        self.put("active", "1.1.1.1", 41, target_type="ip", rule_number=21)
+        self.assertRegex(self.status("--policy", self.policy), r"1\.1\.1\.1 +조치됨 +21 +41분\n")  # 엔진이 아직 풀 때가 아니다
         out = self.status()
         self.assertRegex(out, r"A-1 +user1 +조치됨 +- +41분 +30분 넘게 풀리지 않음")
         self.assertRegex(out, r"A-2 +8\.8\.8\.8 +조치됨 +20 +12분\n")

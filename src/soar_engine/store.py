@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS actions (
     release_from   TEXT,                              -- 해제하기 전 상태. 해제가 거절되면 이 상태로 돌아간다
     doing          TEXT,                              -- 결과 불명이 된 요청. block 또는 release
     released_at    TEXT,
-    release_path   TEXT,                              -- command, screen, outside
+    release_path   TEXT,                              -- command, screen, outside, expired(엔진이 시간이 되어 풂)
     released_by    TEXT,
     release_reason TEXT,
     release_accepted_at TEXT,                         -- 모듈이 풀었다고 답한 시각. NULL이면 다른 사람이 풀었을 수 있다
@@ -110,9 +110,10 @@ CREATE TABLE IF NOT EXISTS actions (
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_action ON actions (target_type, target_value)
 WHERE state IN ({_OPEN_SQL})
 """,
+    # IP는 시간이 지나면 풀려 같은 실행에서 다시 막을 수 있으므로 넣지 않는다
     """
-CREATE UNIQUE INDEX IF NOT EXISTS one_would_act ON actions (run_id, target_type, target_value)
-WHERE state = 'would_act'
+CREATE UNIQUE INDEX IF NOT EXISTS one_would_suspend ON actions (run_id, target_value)
+WHERE state = 'would_act' AND target_type = 'account'
 """,
     """
 CREATE TABLE IF NOT EXISTS decisions (
@@ -302,8 +303,10 @@ class Store:
         )
 
     def would_action(self, run_id: int, target_type: str, target: str) -> dict | None:
+        """이 실행에서 이 대상에 마지막으로 적은 "했을 것"."""
         return self._row(
-            "SELECT * FROM actions WHERE run_id = ? AND target_type = ? AND target_value = ? AND state = 'would_act'",
+            "SELECT * FROM actions WHERE run_id = ? AND target_type = ? AND target_value = ? AND state = 'would_act'"
+            " ORDER BY action_id DESC LIMIT 1",
             (run_id, target_type, target),
         )
 
@@ -338,12 +341,15 @@ class Store:
             {"type": target_type, "target": target, "now": now},
         ).fetchone()[0]
 
-    def count_ip(self, run_id: int | None) -> int:
-        """지금 걸려 있는 IP 차단 수. 실행이 바뀌어도 이어서 센다. run_id를 주면 그 실행의 "했을 것"도 센다."""
+    def count_ip(self, run_id: int | None, since: str = "") -> int:
+        """지금 걸려 있는 IP 차단 수. 실행이 바뀌어도 이어서 센다.
+
+        run_id를 주면 그 실행에서 since보다 뒤에 적은 "했을 것"도 센다. 그보다 먼저 적은 것은 지금쯤 풀렸을 것이다.
+        """
         return self.db.execute(
             "SELECT count(DISTINCT target_value) FROM actions WHERE target_type = 'ip'"
-            f" AND (state IN ({_OPEN_SQL}) OR (state = 'would_act' AND run_id = ?))",
-            (run_id,),
+            f" AND (state IN ({_OPEN_SQL}) OR (state = 'would_act' AND run_id = ? AND planned_at > ?))",
+            (run_id, since),
         ).fetchone()[0]
 
     def suspended_since(self, since: str, count_would: bool) -> set[str]:
@@ -426,10 +432,11 @@ class Store:
         """읽어 둔 조치 a가 그대로일 때만 to로 바꾼다. 바꿨으면 True. 알림이 있으면 같이 저장한다.
 
         detail은 timeline에 적을 말이다. 주지 않으면 error를 적는다.
+        엔진이 스스로 푸는 것은 될 때까지 되풀이하므로, 글이 같은 알림은 처음 한 번만 남긴다.
         """
         with self.db:
             moved = self._move(a, to, stamp(), detail, **fields)
-            if moved and notice:
+            if moved and notice and not (a["release_path"] == "expired" and self._told(notice)):
                 self._insert("notices", notice)
         return moved
 
@@ -448,9 +455,11 @@ class Store:
     def add_notice(self, notice: dict, once: bool = False) -> None:
         """알림 하나를 적는다. once면 이유와 글이 같은 것이 이미 있을 때는 적지 않는다."""
         with self.db:
-            same = "SELECT 1 FROM notices WHERE reason = :reason AND body = :body"
-            if not (once and self._row(same, notice)):
+            if not (once and self._told(notice)):
                 self._insert("notices", notice)
+
+    def _told(self, notice: dict) -> bool:
+        return self._row("SELECT 1 FROM notices WHERE reason = :reason AND body = :body", notice) is not None
 
     # ---- 해제. noibatctl release가 get_action, begin_release, release_answered, finish_release 순서로 부른다
     def get_action(self, ref: str) -> dict | None:
@@ -458,10 +467,11 @@ class Store:
         m = re.fullmatch(r"A-([0-9]{1,9})", ref.strip(), re.I)
         return self._row("SELECT * FROM actions WHERE action_id = ?", (int(m[1]),)) if m else None
 
-    def begin_release(self, ref: str, by: str, reason: str) -> dict | None:
+    def begin_release(self, ref: str, by: str, reason: str, path: str = "command") -> dict | None:
         """해제를 요청하기 직전에 적고 그 조치를 돌려준다. 걸려 있는 조치(active, unknown)가 아니면 바꾸지 않고 None.
 
         앞선 해제에서 풀었다는 답을 이미 받은 조치도 None이다. 지금 걸려 있다면 그 뒤에 다른 사람이 건 것이다.
+        path는 엔진이 스스로 풀 때만 expired로 준다.
         """
         if not by.strip() or not reason.strip():
             raise ValueError("푼 사람과 이유가 있어야 함")
@@ -470,7 +480,7 @@ class Store:
             return None
         fields = {
             "releasing_at": stamp(), "release_from": a["state"],
-            "release_path": "command", "released_by": by, "release_reason": reason,
+            "release_path": path, "released_by": by, "release_reason": reason,
         }  # fmt: skip
         if not self.change_state(a, "releasing", **fields):
             return None
@@ -522,10 +532,13 @@ class Store:
             # 확인하는 동안에 난 경보를 풀기 전의 것으로 거르지 않도록, 풀었다는 답을 받은 때로 적는다
             fields["released_at"] = ours or stamp(result.seen_at or result.at)
             if by["release_path"] == "outside":
-                text = f"[풀려 있음] {a['released_by']}이(가) 풀기 전에 이미 엔진 밖에서 {{}} 푼 것으로 보입니다."
+                who = "엔진" if a["release_path"] == "expired" else a["released_by"]
+                text = f"[풀려 있음] {who}이(가) 풀기 전에 이미 엔진 밖에서 {{}} 푼 것으로 보입니다."
                 note = action_notice(a, "released_outside", "block", text)
             else:
                 who = f"푼 사람 {by['released_by']}, 이유 {by['release_reason']}"
+                if by["release_path"] == "expired":
+                    who = "막아 두는 시간이 지나 엔진이 풀었습니다."
                 note = action_notice(a, "released", "release", f"[풀림] {{}} 확인했습니다. {who}")
         elif ours and result.status == "present" and not just_asked(a, result.at, "releasing_at"):
             to, note, fields["released_at"] = "released", blocked_again_notice(a), ours
