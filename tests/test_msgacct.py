@@ -186,6 +186,14 @@ class MsgacctTest(unittest.TestCase):
                 self.assertEqual((got.message_id, got.never), (None, False))
                 self.assertTrue(got.error)
 
+    def test_lookup_cut_off_in_the_middle_is_tried_again(self):
+        """200을 받고 본문이 오다가 끊겼다. 조회는 바꾼 것이 없으니 다시 해도 된다."""
+        cut = msgacct._NoAnswer("200 응답 없음: TimeoutError")
+        cut.status = 200
+        with mock.patch.object(self.api, "_send", side_effect=cut):
+            self.assertEqual(self.api.lookup("user1"), Result("unreadable", error=str(cut), retry_after=0))
+            self.assertEqual(self.api.block("user1"), Result("no_answer", error=str(cut)))  # 정지는 됐을 수 있어 읽어 봐야 한다
+
     def test_not_connected(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))  # 아무도 듣지 않는 포트

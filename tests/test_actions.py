@@ -281,6 +281,11 @@ class ActTest(ActBase):
         self.assertEqual(self.last("decisions")["detail"], "PermissionError")
         self.assertNotIn(secret, "\n".join(self.store.db.iterdump()))
 
+    def test_place_is_kept_when_the_call_itself_fails(self):
+        with self.assertLogs("soar_engine.blocker", "ERROR") as logs:
+            blocker.call(lambda: Result("present"), IP, broken="unreadable")  # 인자의 수가 맞지 않는다
+        self.assertRegex(logs.output[0], r"TypeError \(blocker\.py:\d+\)$")
+
     def test_confirmed_late(self):
         self.account.answers["check"] = [Result("absent"), Result("unreadable"), Result("present", cleared=False)]
         self.suspend()
@@ -663,6 +668,7 @@ class RetryTest(ActBase):
                 self.ip.answers["block"] = [first]
                 self.judge("100150", IP, datetime.now(KST))
                 self.book._no_more.add(1)
+                self.planned_ago(minutes=6)  # 정한 때가 아니라 마지막으로 요청한 때부터 센다
                 self.waited(timedelta(minutes=4, seconds=50))
                 self.book.step()
                 for _ in range(3):
@@ -705,25 +711,70 @@ class RetryTest(ActBase):
 
     def test_long_wait_does_not_stop_the_reading(self):
         """답을 못 받은 조치는 메신저가 아무리 오래 기다리라고 해도 5분 뒤에는 다시 읽는다."""
-        self.account.answers["block"] = [LOST, replace(BUSY, retry_after=999999.0)]
-        self.suspend()
+        for limit in (300, 90):  # 정책의 stale_after를 따른다
+            with self.subTest(limit=limit):
+                self.setUp()
+                self.policy = replace(self.policy, stale_after=timedelta(seconds=limit))
+                self.restart()
+                self.account.answers["block"] = [LOST, replace(BUSY, retry_after=999999.0)]
+                self.suspend()
+                self.waited()
+                self.book.step()
+                self.pass_time(60)
+                self.book.step()
+                self.assertEqual((self.action()["state"], self.log.count("block")), ("unknown", 2))
+                self.log.clear()
+                self.pass_time(limit - 1)
+                self.book.step()
+                self.assertEqual(self.log, [])
+                self.pass_time(1)
+                self.book.step()
+                self.assertEqual(self.log, ["check"])
+
+    def test_nothing_is_done_without_an_alert(self):
+        """무엇을 보고 정했는지 모르면 지금 정책이 허락하는지도 알 수 없다. 요청하지 않고 끝낸다."""
+        self.put_action("planned", "user1", kind="account", at=datetime.now(KST), alert_ids="[]")
+        self.assertIsNone(self.store.event_of(self.action()))
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log, self.told("error")), ("failed", [], []))
+        self.assertIn("근거가 된 경보를 찾지 못함", self.told("failed")[0])
+
+    def test_new_alert_is_not_lost_with_the_old_action(self):
+        """기다리던 조치가 쓸모없어졌으면 새 경보를 "이미 조치한 대상"으로 넘기지 않고 새로 조치한다."""
+        def new_run():
+            self.store.start_run("2차")
+
+        def person_released():
+            self.add("102005", "user1", datetime.now(KST), actor="boss", kind="screen_release", target_type="account")
+
+        for change in (new_run, person_released):
+            with self.subTest(change=change.__name__):
+                self.setUp()
+                self.account.answers["block"] = [BUSY]
+                self.suspend()
+                change()
+                self.assertEqual(self.suspend(at=datetime.now(KST) + timedelta(seconds=1)), ("act", "rule"))
+                self.assertEqual([a["state"] for a in self.rows("actions")], ["failed", "active"])
+
+    def test_own_rule_is_not_taken_for_another(self):
+        """그 번호를 쓰던 IP의 규칙은 사람이 지웠는데 기록에는 남아 있다. 답을 못 받은 내 규칙을 남의 것으로 보면 아무도 풀지 않는다."""
+        self.put_action("active", IP2, at=datetime.now(KST), rule_number=10)
+
+        def lost():
+            self.ip.on[IP] = 10
+            return LOST
+
+        self.ip.answers = {"block": [lost, replace(BUSY, error="RequestLimitExceeded")],
+                           "check": [lambda: Result("absent")] * (self.policy.verify_attempts + 1)}  # fmt: skip
+        self.judge("100150", IP, datetime.now(KST))
         self.waited()
         self.book.step()
         self.pass_time(60)
         self.book.step()
-        self.assertEqual((self.action()["state"], self.log.count("block")), ("unknown", 2))
-        self.log.clear()
-        self.pass_time(299)
+        self.assertEqual((self.log.count("block"), self.action()["state"]), (2, "unknown"))
+        self.pass_time(60)
         self.book.step()
-        self.assertEqual(self.log, [])
-        self.pass_time(1)
-        self.book.step()
-        self.assertEqual(self.log[0], "check")
-
-    def test_action_without_alerts_goes_on(self):
-        self.put_action("planned", "user1", kind="account", at=datetime.now(KST), alert_ids="[]")
-        self.book.step()
-        self.assertEqual((self.action()["state"], self.told("error")), ("active", []))
+        self.assertEqual((self.action()["state"], self.action()["rule_number"]), ("active", 10))
 
     def test_number_went_to_another_ip(self):
         """답을 못 받은 사이 그 번호로 다른 IP를 막았다. 새 번호를 받아 막는다."""
@@ -833,14 +884,14 @@ class BrokenTest(ActBase):
         self.assertEqual(self.action()["state"], "active")
 
     def test_error_says_what_was_being_done(self):
-        for state, doing, want in (("unknown", "release", "차단 해제를"), ("unknown", "block", "차단을"),
-                                   ("releasing", None, "차단 해제를"), ("requested", None, "차단을")):  # fmt: skip
+        for n, (state, doing, want) in enumerate((
+            ("unknown", "release", "차단 해제를"), ("unknown", "block", "차단을"), ("releasing", None, "차단 해제를"),
+            ("active", None, "차단 해제를"), ("requested", None, "차단을"),
+        ), 10):  # fmt: skip
             with self.subTest(state=state, doing=doing), self.assertLogs("soar_engine.playbook", "ERROR"):
-                self.put_action(state, IP, rule_number=10, doing=doing)
+                self.put_action(state, f"8.8.8.{n}", rule_number=n, doing=doing)
                 self.book._broke(self.action(), RuntimeError())
                 self.assertIn(f"{want} 다루다가", self.last("notices")["body"])
-                with self.store.db:  # 같은 대상에 끝나지 않은 조치는 하나만 둘 수 있다
-                    self.store.db.execute("UPDATE actions SET state = 'released'")
 
     def test_db_error_is_not_swallowed(self):
         """DB에 닿지 못한 것은 조치의 탓이 아니다. 엔진의 반복이 쉬었다가 다시 한다."""

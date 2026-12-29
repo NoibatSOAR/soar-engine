@@ -499,13 +499,13 @@ class Store:
             (target, rule_number, since),
         ) is not None  # fmt: skip
 
-    def number_used(self, action: dict) -> bool:
-        """이 조치의 규칙 번호에 엔진이 다른 IP를 막아 두었는지. 번호 하나에는 규칙이 하나뿐이다."""
+    def number_user(self, action: dict) -> dict | None:
+        """기록에 이 조치의 규칙 번호로 막혀 있다고 적힌 다른 IP의 조치. 실제로 그런지는 읽어 봐야 한다."""
         return self._row(
-            "SELECT 1 FROM actions WHERE action_id != :action_id AND target_type = 'ip' AND state = 'active'"
+            "SELECT * FROM actions WHERE action_id != :action_id AND target_type = 'ip' AND state = 'active'"
             " AND rule_number = :rule_number AND acl_id = :acl_id AND region = :region",
             action,
-        ) is not None  # fmt: skip
+        )
 
     def event_of(self, action: dict) -> dict | None:
         """조치의 조건을 채운 경보 가운데 하나. 어느 룰인지 볼 때 쓴다."""

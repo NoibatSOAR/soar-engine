@@ -186,7 +186,9 @@ def _read_back(book: Playbook, a: dict) -> str:
         return says.get(found, "확인하지 못함")
     before = STATES[a["state"]]
     now = datetime.now(KST)  # 읽기 전에 잰다. 30초 전에 읽은 답을 "확인하지 못함"이라고 하지 않는다
-    done = book.settle(a, 1)
+    done = book.recheck(a)
+    if done is None:
+        return "걸려 있지 않음. 엔진이 다시 요청함"
     after = book.store.get_action(f"A-{a['action_id']}")
     if done and after["state"] != "unknown":
         return f"방금 확인함({before}이었음)"

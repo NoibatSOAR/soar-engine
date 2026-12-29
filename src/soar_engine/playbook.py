@@ -324,6 +324,7 @@ class Playbook:
 
     def _handle(self, event: dict, now: datetime) -> tuple[str, str]:
         self.run = self.store.current_run()  # noibatctl이 새 실행을 시작했을 수 있다
+        self._drop_called_off(event)
         for _ in range(5):
             v = judge(event, self.policy, self._facts(event, now), now)
             if v.outcome == "act":
@@ -335,6 +336,12 @@ class Playbook:
             if v:
                 return self._save(event, v, now)
         return self._save(event, Verdict("notify", "state_unreadable"), now)
+
+    def _drop_called_off(self, event: dict) -> None:
+        """이 대상에 기다리는 조치가 있는데 이제 하지 않을 것이면 먼저 닫는다. 두면 새 경보가 "이미 조치한 대상"이 되어 묻힌다."""
+        a = self.store.open_action(event["target_type"], event["target_value"]) if event["target_value"] else None
+        if a and a["state"] == "planned" and self._module(a) and (why := self._called_off(a)):
+            self._give_up(a, why)
 
     # ---- 조치. 대응 모드에서만 온다
     def _act(self, event: dict, v: Verdict, now: datetime) -> tuple[str, str]:
@@ -402,7 +409,7 @@ class Playbook:
         error, tried = result.error or "실패함", self._tries[a["action_id"]]
         self._tries[a["action_id"]] += 1
         fields = {"error": error}
-        if a["doing"] and self.store.number_used(a):
+        if a["doing"] and self._number_taken(a):
             fields["doing"] = None  # 그 번호에 다른 IP가 들어갔으니 앞의 요청은 걸리지 않았다. 새 번호로 처음부터 한다
         elif a["doing"]:  # 답을 못 받은 요청이 앞에 있다. 상태를 읽어 보고 다시 요청해야 한다
             self.store.change_state(a, "unknown", error=error)
@@ -415,6 +422,16 @@ class Playbook:
         self.store.change_state(a, "planned", note, **fields)
         left = (until - datetime.now().astimezone()).total_seconds()  # 끝날 때가 되면 바로 끝맺는다
         return min(max(BACKOFF_S[min(tried, len(BACKOFF_S) - 1)], result.retry_after), max(left, 0.0))
+
+    def _number_taken(self, a: dict) -> bool:
+        """이 조치의 규칙 번호를 다른 IP가 차지하고 있는지. 번호 하나에는 규칙이 하나뿐이라, 그러면 앞의 요청은 걸리지 않았다.
+
+        기록만 보면 안 된다. 그 IP의 규칙을 사람이 지웠으면 그 번호에 있는 것은 답을 못 받은 내 규칙일 수 있다.
+        """
+        if not (other := self.store.number_user(a)):
+            return False
+        module = self.modules["ip"]
+        return call(module.check, other["target_value"], other["rule_number"], broken="unreadable").status == "present"
 
     def _try(self, a: dict) -> float | None:
         """예정으로 남은 조치를 다시 해 본다. 또 기다려야 하면 그때까지의 초를 돌려준다."""
@@ -448,9 +465,10 @@ class Playbook:
             return NEW_RUN
         if _is_exempt(a, policy):
             return REASONS["exempt"]
-        event = self.store.event_of(a) or {}
+        if not (event := self.store.event_of(a)):  # 어느 룰인지 모르면 지금 정책이 허락하는지 알 수 없다
+            return "근거가 된 경보를 찾지 못함"
         actions = {"waf": policy.waf_action, "admin_login": policy.admin_login_action}
-        if actions.get(event.get("kind")) == "notify" or event.get("rule_id") in policy.notify_only_rules:
+        if actions.get(event["kind"]) == "notify" or event["rule_id"] in policy.notify_only_rules:
             return REASONS["by_policy"]
         released = self.store.last_release(a["target_type"], a["target_value"], stamp(now))
         if released and released > (a["first_alert_at"] or a["planned_at"]):
@@ -627,6 +645,11 @@ class Playbook:
             note = action_notice(a, "failed", "block", f"[실패] {{}} 하지 못했습니다. {why}")
             return self.store.change_state(a, "failed", note, error=why)
         return self._conclude(a, self._read(a, attempts))
+
+    def recheck(self, a: dict) -> bool | None:
+        """noibatctl이 결과를 모르는 조치를 한 번 읽는다. 상태가 바뀌었으면 True. 엔진이 다시 요청할 것이면 닫지 않고 None."""
+        found = self._read(a, 1)
+        return None if a["state"] == "unknown" and self._not_there(a, found) else self._conclude(a, found)
 
     def _read(self, a: dict, attempts: int) -> Result:
         """하던 일이 됐는지 읽는다."""

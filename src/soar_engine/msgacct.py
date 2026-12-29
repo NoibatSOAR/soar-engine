@@ -169,7 +169,8 @@ class MessengerAccounts:
         except _NotSent as e:
             return Result("unreadable", error=str(e), retry_after=e.retry_after)
         except _NoAnswer as e:
-            return Result("unreadable", error=str(e), retry_after=_again(e.status))
+            # 200을 받고 본문이 오다가 끊긴 것도 다시 하면 된다. 읽기만 해서 바뀐 것이 없다
+            return Result("unreadable", error=str(e), retry_after=_again(None if e.status == 200 else e.status))
         if status == 200:
             count = body.get("session_count")
             # 역할을 모르면 owner인지 알 수 없으므로 읽지 못한 것으로 본다. True도 int라서 type으로 견준다

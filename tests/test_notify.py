@@ -1,5 +1,6 @@
 """관제 방 알림 보내기. 메신저는 받은 것을 기억하는 가짜다. 같은 이름의 알림이 다시 오면 실제 메신저처럼 앞의 번호를 준다."""
 
+import linecache
 import re
 import sqlite3
 import tempfile
@@ -381,7 +382,8 @@ class BrokenTest(NotifyBase):
         with mock.patch("threading.Thread.start", side_effect=RuntimeError("can't start new thread")):
             with self.assertLogs("soar_engine.notify", "ERROR") as logs:
                 self.turns(BROKEN_MAX * 3)
-        self.assertRegex(logs.output[0], r"RuntimeError \(notify\.py:\d+\)")  # 라이브러리의 줄이 아니라 부른 줄
+        line = re.search(r"RuntimeError \(notify\.py:(\d+)\)", logs.output[0])[1]  # 라이브러리의 줄이 아니라 부른 줄
+        self.assertIn("_pool.submit(", linecache.getline(notify.__file__, int(line)))
         self.assertEqual(self.room.asked, [])
         self.notifier.step()
         self.notifier.finish()
