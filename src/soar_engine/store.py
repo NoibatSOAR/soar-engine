@@ -427,9 +427,10 @@ class Store:
 
         요청하지 않았거나 거절된 실패는 뺀다. 답을 못 받고 다시 읽었을 때 걸려 있지 않아 실패로 닫은 것(doing이 block)은
         센다. 읽기 전에 사람이 풀었을 수 있고, 그 경보가 늦게 오면 그 사이에 상한을 넘긴다.
+        마지막으로 요청한 때부터 센다. 다시 하느라 정하고 몇 분 뒤에 정지됐을 수 있다.
         """
         rows = self.db.execute(
-            "SELECT target_value FROM actions WHERE target_type = 'account' AND planned_at > ?"
+            "SELECT target_value FROM actions WHERE target_type = 'account' AND coalesce(requested_at, planned_at) > ?"
             " AND (state != 'failed' OR doing = 'block') AND (state != 'would_act' OR ?)",
             (since, count_would),
         )

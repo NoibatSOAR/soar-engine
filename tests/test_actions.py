@@ -510,6 +510,16 @@ class RetryTest(ActBase):
         self.assertEqual(self.told("failed"), ["[실패] user1 계정 정지를 하지 않았습니다. 5분 안에 하지 못함. 마지막 이유: 429 rate_limited (A-1)"])
         self.assertEqual(self.store.suspended_since("", False), set())  # 정지하지 않았으므로 상한의 자리를 돌려준다
 
+    def test_limit_counts_from_the_request_not_the_decision(self):
+        """다시 하느라 늦게 정지된 계정이 상한에서 일찍 빠지면, 15분에 정해 둔 수보다 많이 정지한다."""
+        for i in range(self.policy.max_suspend):
+            self.suspend(f"user{i}")
+        ago = lambda **by: stamp(datetime.now(KST) - timedelta(**by))  # noqa: E731
+        for requested, want in ((ago(minutes=12), ("notify", "limit")), (ago(minutes=15, seconds=1), ("act", "rule"))):
+            with self.store.db:
+                self.store.db.execute("UPDATE actions SET planned_at = ?, requested_at = ?", (ago(minutes=16), requested))
+            self.assertEqual(self.suspend("user9"), want)
+
     def test_same_error_is_not_repeated(self):
         """권한 없음처럼 다시 해도 같은 오류는 바로 끝낸다. 다시 하다가 만나도 그렇다."""
         denied = Result("refused", error="UnauthorizedOperation")
