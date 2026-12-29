@@ -151,7 +151,22 @@ class MsgacctTest(unittest.TestCase):
 
     def test_retry_after_is_kept_for_the_record(self):
         got = self.ask("block", 429, {"error": "rate_limited"}, ("Retry-After", "59"))
-        self.assertEqual(got, Result("refused", error="429 rate_limited, 59초 뒤에 다시 받음"))
+        self.assertEqual(got, Result("refused", error="429 rate_limited, 59초 뒤에 다시 받음", retry_after=59))
+
+    def test_which_failures_are_worth_trying_again(self):
+        """권한 없음처럼 다시 해도 같은 실패에는 retry_after가 없다."""
+        again = [((429, {"error": "rate_limited"}, ("Retry-After", "7")), 7), ((429, {}, ("Retry-After", "x")), 0),
+                 ((408, {}), 0), ((503, {"error": "busy"}, ("Retry-After", "1")), 1)]  # fmt: skip
+        never = [(c, {"error": "x"}) for c in (400, 401, 403, 404, 405, 413)] + [(503, {"error": "exempt_list_unavailable"})]
+        for function in ("lookup", "block"):
+            for answer, wait in again + [(a, None) for a in never]:
+                with self.subTest(function=function, answer=answer):
+                    self.assertEqual(self.ask(function, *answer).retry_after, wait)
+        for answer in ((500, {}), (503, {"error": "db_unavailable"}), ("close", None), ("wait", None)):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.ask("lookup", *answer).retry_after, 0)
+        self.assertIsNone(self.user("lookup", "active", role="owner").retry_after)
+        self.assertIsNone(self.ask("lookup", 200, b"[]").retry_after)
 
     def test_post(self):
         def post(*answer):
@@ -171,12 +186,26 @@ class MsgacctTest(unittest.TestCase):
                 self.assertEqual((got.message_id, got.never), (None, False))
                 self.assertTrue(got.error)
 
+    def test_lookup_cut_off_in_the_middle_is_tried_again(self):
+        """200을 받고 본문이 오다가 끊겼다. 조회는 바꾼 것이 없으니 다시 해도 된다."""
+        cut = msgacct._NoAnswer("200 응답 없음: TimeoutError")
+        cut.status = 200
+        with mock.patch.object(self.api, "_send", side_effect=cut):
+            self.assertEqual(self.api.lookup("user1"), Result("unreadable", error=str(cut), retry_after=0))
+            self.assertEqual(self.api.block("user1"), Result("no_answer", error=str(cut)))  # 정지는 됐을 수 있어 읽어 봐야 한다
+
     def test_not_connected(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))  # 아무도 듣지 않는 포트
             api = self.make(s.getsockname()[1])
             self.assertEqual(api.block("user1").status, "refused")  # 보내지 못했으니 바뀐 것이 없다
             self.assertEqual(api.lookup("user1").status, "unreadable")
+            self.assertEqual((api.block("user1").retry_after, api.lookup("user1").retry_after), (0, 0))
+        wrong = ssl.SSLCertVerificationError("x")  # 기다려도 풀리지 않는다
+        with mock.patch("http.client.HTTPConnection.connect", side_effect=wrong):
+            for got in (self.api.block("user1"), self.api.lookup("user1")):
+                self.assertIsNone(got.retry_after)
+                self.assertIn("SSLCertVerificationError", got.error)
 
     def test_timeout(self):
         start = time.monotonic()
@@ -265,7 +294,7 @@ class MsgacctTest(unittest.TestCase):
             most.append(len(inside))
             time.sleep(0.03)
             inside.pop()
-            return 200, {"message_id": 7}, "200"
+            return 200, {"message_id": 7}, "200", 0.0
 
         with mock.patch.object(self.api, "_send_one", send), ThreadPoolExecutor(3) as pool:
             list(pool.map(self.api.post, ("n-1", "n-2", "n-3"), ("알림",) * 3))

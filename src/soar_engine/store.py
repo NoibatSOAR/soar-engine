@@ -20,7 +20,8 @@ KST = timezone(timedelta(hours=9))
 # 요청한 지 얼마 안 됐으면 "안 걸려 있음"을 읽어도 끝난 것이 아니다. 메신저는 우리가 기다리기를 그만둔 요청을
 # DB 제한 시간(10초)까지 마저 처리하고, AWS는 바꾼 것이 조금 뒤에 보일 수 있다
 APPLY_WAIT = timedelta(seconds=30)
-TOO_EARLY = f"걸려 있지 않으나 요청한 지 {APPLY_WAIT.seconds}초가 안 돼 아직 모름"
+# 막은 것을 한 번도 확인하지 못한 IP는 더 오래 본다. AWS에 늦게 보일 뿐인데 닫으면, 규칙이 남은 채 아무도 풀지 않는다
+LATE_WAIT = timedelta(minutes=5)
 
 # 실제로 걸려 있거나 걸려 있을 수 있는 상태. 같은 대상에 하나만 있을 수 있다
 OPEN = ("planned", "requested", "active", "unknown", "releasing")
@@ -28,10 +29,10 @@ OPEN = ("planned", "requested", "active", "unknown", "releasing")
 # 바뀔 수 있는 길. would_act는 끝난 상태다. 닫은 뒤에 화면 해제 경보가 와서 실제로 언제 누가 풀었는지 알게 되면
 # failed와 released도 그 내용으로 고친다
 MOVES = {
-    "planned": {"requested", "failed"},
-    "requested": {"active", "failed", "unknown"},
+    "planned": {"planned", "requested", "failed"},  # planned → planned는 상태도 읽지 못해 다시 기다리는 것이다
+    "requested": {"active", "failed", "unknown", "planned"},  # planned는 거절되어 기다렸다 다시 하는 것이다
     "active": {"releasing", "released"},
-    "unknown": {"active", "failed", "releasing", "released"},
+    "unknown": {"active", "failed", "releasing", "released", "requested"},  # requested는 걸려 있지 않아 다시 요청하는 것이다
     "releasing": {"active", "unknown", "released"},
     "failed": {"released"},
     "released": {"released"},
@@ -113,7 +114,9 @@ CREATE TABLE IF NOT EXISTS actions (
     released_by    TEXT,
     release_reason TEXT,
     release_accepted_at TEXT,                         -- 모듈이 풀었다고 답한 시각. NULL이면 다른 사람이 풀었을 수 있다
-    error          TEXT
+    error          TEXT,
+    acl_id         TEXT,                              -- IP를 막은 네트워크 ACL. 계정이거나 "했을 것"이면 NULL
+    region         TEXT                               -- 그 ACL이 있는 AWS 리전
 )
 """,
     f"""
@@ -169,6 +172,8 @@ CREATE TABLE IF NOT EXISTS notices (
 
 # 알림 보내기보다 먼저 만들어진 DB의 notices에 없는 칸
 NOTICE_ADDED = {"sent_as": "TEXT", "message_id": "INTEGER", "skipped": "TEXT"}
+# IP를 어느 네트워크 ACL에 막았는지 적기 전에 만들어진 DB의 actions에 없는 칸
+ACTION_ADDED = {"acl_id": "TEXT", "region": "TEXT"}
 NO_SENDER = "알림을 보내는 기능이 없던 때"
 OBSERVING = "관찰 모드"
 
@@ -209,9 +214,22 @@ def stamp(t: datetime | None = None) -> str:
     return (t or datetime.now(KST)).astimezone(KST).isoformat(timespec="milliseconds")
 
 
-def just_asked(action: dict, at: datetime, column: str = "requested_at") -> bool:
+def just_asked(action: dict, at: datetime, column: str = "requested_at", wait: timedelta | None = None) -> bool:
     """실제 상태를 읽은 때(at)가 요청한 지 얼마 안 된 때인지. column은 어느 요청인지다."""
-    return at - datetime.fromisoformat(action[column]) < APPLY_WAIT
+    if wait is None:
+        wait = _unseen_wait(action) if column == "requested_at" else APPLY_WAIT
+    return at - datetime.fromisoformat(action[column]) < wait
+
+
+def _unseen_wait(action: dict) -> timedelta:
+    """요청하고 이만큼 지나야 "안 걸려 있음"을 믿는다."""
+    return LATE_WAIT if action["target_type"] == "ip" and not action["confirmed_at"] else APPLY_WAIT
+
+
+def too_early(action: dict) -> str:
+    """요청한 지 얼마 안 돼 "안 걸려 있음"을 믿지 않을 때 쓰는 말."""
+    wait = "5분이" if _unseen_wait(action) == LATE_WAIT else "30초가"
+    return f"요청한 지 {wait} 안 돼 아직 모름"
 
 
 class Store:
@@ -224,19 +242,21 @@ class Store:
         with self.db:
             for sql in SCHEMA:
                 self.db.execute(sql)
-        self._add_notice_columns()
+        self._add_columns("actions", ACTION_ADDED)
+        # 알림을 보내지 않던 엔진이 쌓은 알림은 한꺼번에 나가지 않게 닫아 둔다
+        self._add_columns("notices", NOTICE_ADDED, f"UPDATE notices SET skipped = '{NO_SENDER}' WHERE {UNSENT}")
         with self.db:
             for sql in NOTICE_INDEXES:
                 self.db.execute(sql)
         self.quiet: str | None = None  # 지금 적는 알림을 보내지 않을 이유. 관찰 모드의 엔진이 정한다
         self._judged = 0  # 여기까지는 모두 판단했다. 다시 훑지 않으려고 둔다
 
-    def _add_notice_columns(self) -> None:
-        """앞선 엔진이 만든 notices에 없는 칸을 더한다. 그때 쌓인 알림은 한꺼번에 나가지 않게 닫아 둔다."""
+    def _add_columns(self, table: str, added: dict[str, str], then: str = "") -> None:
+        """앞선 엔진이 만든 표에 없는 칸을 더한다. then은 칸을 더했을 때만 이어서 하는 일이다."""
 
         def missing() -> list[str]:
-            have = {r[1] for r in self.db.execute("PRAGMA table_info(notices)")}
-            return [c for c in NOTICE_ADDED if c not in have]
+            have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            return [c for c in added if c not in have]
 
         if not missing():
             return
@@ -244,9 +264,9 @@ class Store:
             self.db.execute("BEGIN IMMEDIATE")
             columns = missing()  # 기다리는 사이에 noibatctl이 먼저 더했을 수 있다
             for c in columns:
-                self.db.execute(f"ALTER TABLE notices ADD COLUMN {c} {NOTICE_ADDED[c]}")
-            if columns:
-                self.db.execute(f"UPDATE notices SET skipped = ? WHERE {UNSENT}", (NO_SENDER,))
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {c} {added[c]}")
+            if columns and then:
+                self.db.execute(then)
 
     def close(self) -> None:
         self.db.close()
@@ -389,15 +409,17 @@ class Store:
             {"type": target_type, "target": target, "now": now},
         ).fetchone()[0]
 
-    def count_ip(self, run_id: int | None, since: str = "") -> int:
+    def count_ip(self, run_id: int | None, since: str = "", acl: tuple[str, str] = ("", "")) -> int:
         """지금 걸려 있는 IP 차단 수. 실행이 바뀌어도 이어서 센다.
 
+        acl은 (네트워크 ACL, 리전)이다. 주면 다른 ACL에 막은 것은 빼고, 어디에 막았는지 모르는 것은 센다.
         run_id를 주면 그 실행에서 since보다 뒤에 적은 "했을 것"도 센다. 그보다 먼저 적은 것은 지금쯤 풀렸을 것이다.
         """
         return self.db.execute(
             "SELECT count(DISTINCT target_value) FROM actions WHERE target_type = 'ip'"
-            f" AND (state IN ({_OPEN_SQL}) OR (state = 'would_act' AND run_id = ? AND planned_at > ?))",
-            (run_id, since),
+            f" AND (state IN ({_OPEN_SQL}) OR (state = 'would_act' AND run_id = ? AND planned_at > ?))"
+            " AND (? = '' OR acl_id IS NULL OR (acl_id = ? AND region = ?))",
+            (run_id, since, acl[0], *acl),
         ).fetchone()[0]
 
     def suspended_since(self, since: str, count_would: bool) -> set[str]:
@@ -405,9 +427,10 @@ class Store:
 
         요청하지 않았거나 거절된 실패는 뺀다. 답을 못 받고 다시 읽었을 때 걸려 있지 않아 실패로 닫은 것(doing이 block)은
         센다. 읽기 전에 사람이 풀었을 수 있고, 그 경보가 늦게 오면 그 사이에 상한을 넘긴다.
+        마지막으로 요청한 때부터 센다. 다시 하느라 정하고 몇 분 뒤에 정지됐을 수 있다.
         """
         rows = self.db.execute(
-            "SELECT target_value FROM actions WHERE target_type = 'account' AND planned_at > ?"
+            "SELECT target_value FROM actions WHERE target_type = 'account' AND coalesce(requested_at, planned_at) > ?"
             " AND (state != 'failed' OR doing = 'block') AND (state != 'would_act' OR ?)",
             (since, count_would),
         )
@@ -467,12 +490,34 @@ class Store:
                 self._insert_notice(notice | {"action_id": action_id})
         return action_id
 
-    def begin_request(self, a: dict) -> bool:
+    def just_released(self, target: str, rule_number: int | None) -> bool:
+        """이 IP의 그 번호 규칙을 방금 풀었는지. AWS가 아직 옛 상태를 줄 수 있는 때다."""
+        since = stamp(datetime.now(KST) - APPLY_WAIT)
+        return self._row(
+            "SELECT 1 FROM actions WHERE target_type = 'ip' AND target_value = ? AND rule_number = ?"
+            " AND state = 'released' AND released_at > ?",
+            (target, rule_number, since),
+        ) is not None  # fmt: skip
+
+    def number_user(self, action: dict) -> dict | None:
+        """기록에 이 조치의 규칙 번호로 막혀 있다고 적힌 다른 IP의 조치. 실제로 그런지는 읽어 봐야 한다."""
+        return self._row(
+            "SELECT * FROM actions WHERE action_id != :action_id AND target_type = 'ip' AND state = 'active'"
+            " AND rule_number = :rule_number AND acl_id = :acl_id AND region = :region",
+            action,
+        )
+
+    def event_of(self, action: dict) -> dict | None:
+        """조치의 조건을 채운 경보 가운데 하나. 어느 룰인지 볼 때 쓴다."""
+        ids = json.loads(action["alert_ids"])
+        return self._row(f"SELECT {EVENT} FROM events WHERE alert_id = ?", (ids[0],)) if ids else None
+
+    def begin_request(self, a: dict, **fields: object) -> bool:
         """조치를 요청하기 직전에 적는다. 그 사이에 새 테스트 실행이 시작됐으면 적지 않고 False."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             now = stamp()
-            return self.current_run()["run_id"] == a["run_id"] and self._move(a, "requested", now, requested_at=now)
+            return self.current_run()["run_id"] == a["run_id"] and self._move(a, "requested", now, **fields | {"requested_at": now})
 
     def change_state(
         self, a: dict, to: str, notice: dict | None = None, detail: str | None = None, **fields: object
@@ -633,7 +678,7 @@ class Store:
         if sent.status == "already_absent" and (result.status != "absent" or not just_asked(a, sent.at)):
             result = replace(sent, status="absent")  # 풀려 있다는 확답이다. 믿을 수 있는 가장 이른 답을 쓴다
         if result.status == "absent" and not ours and just_asked(a, result.at):
-            result = Result("unreadable", error=TOO_EARLY)  # 여기서 닫으면 뒤늦게 걸린 것이 기록 없이 남는다
+            result = Result("unreadable", error=f"걸려 있지 않으나 {too_early(a)}")  # 여기서 닫으면 뒤늦게 걸린 것이 기록 없이 남는다
         if result.status == "absent":
             to, by = "released", a | fields
             # 확인하는 동안에 난 경보를 풀기 전의 것으로 거르지 않도록, 풀었다는 답을 받은 때로 적는다

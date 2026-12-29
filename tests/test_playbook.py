@@ -63,6 +63,7 @@ class Base(unittest.TestCase):
                 "run_id": self.book.run["run_id"], "target_type": kind, "target_value": target, "state": state,
                 "alert_ids": "[]", "requested_by": "engine", "planned_at": stamp(at),
                 "requested_at": stamp(at), "confirmed_at": stamp(at),
+                "acl_id": self.policy.acl_id if kind == "ip" else None, "region": self.policy.region if kind == "ip" else None,
             } | fields)  # fmt: skip
 
 

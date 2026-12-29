@@ -24,6 +24,8 @@ MAX_BODY = 64 * 1024
 # 메신저 서버가 계정을 바꾸기 전에 거절하는 응답. 이 밖의 실패는 바뀌었는지 알 수 없다
 REFUSED = {400, 401, 403, 404, 405, 408, 409, 413, 415, 429, 431}
 REFUSED_503 = {"busy", "exempt_list_unavailable"}
+# 기다렸다 다시 하면 될 수 있는 응답. 5xx도 그렇지만, 예외 계정 목록이 틀린 것은 사람이 고쳐야 한다
+AGAIN, NOT_AGAIN_503 = {408, 429}, "exempt_list_unavailable"
 
 # 같은 알림을 다시 보내도 결과가 같은 거절. 알림의 이름이나 글이 틀렸다
 NEVER = {400, 409, 413}
@@ -41,7 +43,9 @@ class Posted:
 
 
 class _NotSent(Exception):
-    """연결하지 못해 요청을 보내지 못함."""
+    """연결하지 못해 요청을 보내지 못함. 다시 하면 될 수 있으면 retry_after가 있다."""
+
+    retry_after: float | None = 0.0
 
 
 class _NoAnswer(Exception):
@@ -95,6 +99,11 @@ def _connect(host: str, port: int, until: float) -> socket.socket:
     raise failed
 
 
+def _again(status: int | None, name: object = None, wait: float = 0.0) -> float | None:
+    """이 응답을 받았을 때 다시 하기까지 적어도 기다릴 초. 다시 해도 같으면 None. status가 없으면 응답을 못 받은 것이다."""
+    return wait if status is None or status in AGAIN or status >= 500 and name != NOT_AGAIN_503 else None
+
+
 def _one_of(value: object, known: set[str]) -> bool:
     return isinstance(value, str) and value in known
 
@@ -140,7 +149,7 @@ class MessengerAccounts:
     def post(self, alert_id: str, text: str) -> Posted:
         """관제 방에 알림 하나를 올린다. 같은 alert_id와 글을 다시 보내면 메신저는 올리지 않고 앞의 번호를 준다."""
         try:
-            status, body, error = self._send("POST", "/engine/alert", {"alert_id": alert_id, "body": text})
+            status, body, error, _ = self._send("POST", "/engine/alert", {"alert_id": alert_id, "body": text})
         except _NotSent as e:
             return Posted(error=str(e))
         except _NoAnswer as e:  # 거절한다는 코드를 받았으면 본문이 오지 않아도 거절이다
@@ -156,39 +165,48 @@ class MessengerAccounts:
         if not NAME.fullmatch(name):
             return Result("no_account", error="bad_name")
         try:
-            status, body, error = self._send("GET", f"/engine/users/{name}")
-        except (_NotSent, _NoAnswer) as e:
-            return Result("unreadable", error=str(e))
+            status, body, error, wait = self._send("GET", f"/engine/users/{name}")
+        except _NotSent as e:
+            return Result("unreadable", error=str(e), retry_after=e.retry_after)
+        except _NoAnswer as e:
+            # 200을 받고 본문이 오다가 끊긴 것도 다시 하면 된다. 읽기만 해서 바뀐 것이 없다
+            return Result("unreadable", error=str(e), retry_after=_again(None if e.status == 200 else e.status))
         if status == 200:
             count = body.get("session_count")
             # 역할을 모르면 owner인지 알 수 없으므로 읽지 못한 것으로 본다. True도 int라서 type으로 견준다
             known = _one_of(body.get("status"), STATUSES) and _one_of(body.get("role"), ROLES)
             return body if known and type(count) is int and count >= 0 else Result("unreadable", error="모르는 응답")
-        return Result("no_account" if error == "404 user_not_found" else "unreadable", error=error)
+        if error == "404 user_not_found":
+            return Result("no_account", error=error)
+        return Result("unreadable", error=error, retry_after=_again(status, body.get("error"), wait))
 
     def _change(self, name: str, to: str) -> Result:
         if not NAME.fullmatch(name):
             return Result("refused", error="bad_name")
         try:
-            status, body, error = self._send("POST", f"/engine/users/{name}/status", {"status": to})
+            status, body, error, wait = self._send("POST", f"/engine/users/{name}/status", {"status": to})
         except _NotSent as e:
-            return Result("refused", error=str(e))
+            return Result("refused", error=str(e), retry_after=e.retry_after)
         except _NoAnswer as e:  # 503은 바꾸기 전에 거절한 것인지 본문을 봐야 안다
-            return Result("refused" if e.status in REFUSED else "no_answer", error=str(e))
+            if e.status in REFUSED:
+                return Result("refused", error=str(e), retry_after=_again(e.status))
+            return Result("no_answer", error=str(e))
         if status == 200:
             if body.get("status") != to or type(body.get("changed")) is not bool:
                 return Result("no_answer", error="모르는 응답")
             same = "already_absent" if to == "active" else "already_present"
             return Result("accepted" if body["changed"] else same)
         refused = status in REFUSED or (status == 503 and _one_of(body.get("error"), REFUSED_503))
-        return Result("refused" if refused else "no_answer", error=error)
+        if refused:
+            return Result("refused", error=error, retry_after=_again(status, body.get("error"), wait))
+        return Result("no_answer", error=error)
 
-    def _send(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict, str]:
+    def _send(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict, str, float]:
         with self._one:
             return self._send_one(method, path, body)
 
-    def _send_one(self, method: str, path: str, body: dict | None) -> tuple[int, dict, str]:
-        """요청 하나. (응답 코드, 본문, 오류 이름)을 돌려준다.
+    def _send_one(self, method: str, path: str, body: dict | None) -> tuple[int, dict, str, float]:
+        """요청 하나. (응답 코드, 본문, 오류 이름, 메신저가 기다리라고 한 초)를 돌려준다.
 
         이름 찾기부터 답을 다 읽을 때까지 제한 시간 하나로 센다. 엔진은 한 번에 하나씩 하기 때문에 그동안 다른 조치도 멈춘다.
         이름 찾기만은 도중에 끊지 못한다. 그러다 제한 시간이 지났으면 요청을 보내지 않는다.
@@ -204,7 +222,10 @@ class MessengerAccounts:
                 conn.connect()
                 _limit(conn.sock, until)
             except OSError as e:  # 인증서가 맞지 않는 것과 시간 초과도 OSError다
-                raise _NotSent(f"연결하지 못함: {type(e).__name__}") from e
+                failed = _NotSent(f"연결하지 못함: {type(e).__name__}")
+                if isinstance(e, ssl.SSLCertVerificationError):  # 인증서는 사람이 고쳐야 한다
+                    failed.retry_after = None
+                raise failed from e
             try:
                 conn.request(method, path, data, headers)
                 response = http.client.HTTPResponse(_Until(conn.sock, until), method=method)
@@ -226,6 +247,8 @@ class MessengerAccounts:
             answer = None
         answer = answer if isinstance(answer, dict) else {}
         error = f"{status} {str(answer.get('error', ''))[:60]}".strip()
-        if status == 429 and (wait := response.getheader("Retry-After", "")).isdecimal():
-            error += f", {wait[:6]}초 뒤에 다시 받음"
-        return status, answer, error
+        wait = response.getheader("Retry-After", "")[:6]
+        wait = int(wait) if wait.isascii() and wait.isdecimal() else 0
+        if status == 429 and wait:
+            error += f", {wait}초 뒤에 다시 받음"
+        return status, answer, error, float(wait)

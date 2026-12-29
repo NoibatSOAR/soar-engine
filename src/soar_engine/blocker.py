@@ -1,7 +1,7 @@
 """차단 모듈의 약속. IP 차단(nacl)과 계정 정지(msgacct)를 엔진이 같은 방법으로 부른다.
 
 실패를 예외로 던지지 않고 Result로 돌려준다. refused는 바뀐 것이 없다고 확실할 때만 쓰고,
-조금이라도 모르면 no_answer를 쓴다. 엔진은 no_answer를 받으면 다시 요청하지 않고 읽어서 확인한다.
+조금이라도 모르면 no_answer를 쓴다. 엔진은 no_answer를 받으면 먼저 읽어 보고, 걸려 있지 않을 때만 다시 요청한다.
 
 모듈 안에서도 요청을 다시 보내지 않는다. 라이브러리가 스스로 다시 보내면(boto3의 기본값이 그렇다) 끈다.
 첫 요청이 처리됐는데 답만 못 받았을 때 다시 보내면 "이미 있음"으로 거절되어, 막아 놓고 refused로 답하게 된다.
@@ -34,6 +34,9 @@ class Result:
     rule_number: int | None = None  # 찾은 규칙 번호
     free_number: int | None = None  # lookup의 not_blocked만. 넣을 수 있는 가장 작은 번호
     error: str | None = None  # 거절되거나 읽지 못한 이유. 기록과 알림에만 쓴다
+    # lookup의 unreadable과 block의 refused만. 기다렸다 다시 하면 될 수 있는 실패면 적어도 기다릴 초.
+    # 권한 없음처럼 다시 해도 같은 실패면 None
+    retry_after: float | None = None
     cleared: bool | None = None  # check의 present만. 효과까지 확인했으면 True, 아니면 False, 볼 수 없으면 None
     seen_at: datetime | None = None  # verify가 채운다. 바라던 상태를 처음 읽은 시각
     at: datetime = field(default_factory=lambda: datetime.now().astimezone(), compare=False)  # 이 답을 받은 시각
@@ -60,14 +63,24 @@ def call(function: Callable[..., Result], *args: object, broken: str) -> Result:
         return function(*args)
     except Exception as e:
         name = type(e).__name__
-        log.error("차단 모듈에서 예외가 남: %s (%s)", name, _where(e))
+        log.error("차단 모듈에서 예외가 남: %s (%s)", name, where(e, skip=1))
         return Result(broken, error=name)
 
 
-def _where(e: Exception) -> str:
-    """예외가 난 모듈의 파일 이름과 줄 번호. 모듈이 부른 라이브러리 안에서 났으면 그것을 부른 줄이다."""
+def where(e: BaseException, skip: int = 0) -> str:
+    """예외가 난 곳의 파일 이름과 줄 번호. 라이브러리 안에서 났으면 그것을 부른 엔진의 줄이다.
+
+    skip은 앞에서 뺄 줄 수다. call처럼 늘 같은 줄에서 남의 함수를 부르는 곳은 그 줄을 적어도 알 수 있는 것이 없다.
+    빼고 남는 것이 없으면 빼지 않는다.
+
+    예외의 글에는 계정 ID 같은 것이 들어 있을 수 있어, 예상 밖의 예외는 종류와 이것만 남긴다.
+    """
     frames = traceback.extract_tb(e.__traceback__)
-    mine = [f for f in frames[1:] if f.filename == frames[1].filename] or frames
+    frames = frames[skip:] or frames
+    if not frames:
+        return "위치 모름"
+    ours = [f for f in frames if Path(f.filename).parent == Path(__file__).parent]
+    mine = ours or [f for f in frames if f.filename == frames[0].filename]
     return f"{Path(mine[-1].filename).name}:{mine[-1].lineno}"
 
 

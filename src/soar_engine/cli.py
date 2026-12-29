@@ -13,11 +13,9 @@ from pathlib import Path
 from soar_engine import policy
 from soar_engine.engine import connect
 from soar_engine.playbook import RELEASE_WAIT, Playbook
-from soar_engine.store import APPLY_WAIT, AT_SQL, COLUMNS, KST, OBSERVING, OPEN, Store, is_ours, just_asked, stamp
+from soar_engine.store import AT_SQL, COLUMNS, KST, OBSERVING, OPEN, Store, is_ours, just_asked, stamp, too_early
 
 DB_ENV, POLICY_ENV = "SOAR_ENGINE_DB", "SOAR_ENGINE_POLICY"
-
-WAIT = f"요청한 지 {APPLY_WAIT.seconds}초가 안 돼 아직 모름. 잠시 뒤 다시 봐야 함"
 
 STATES = {
     "would_act": "했을 것",
@@ -144,7 +142,9 @@ def _status(args: argparse.Namespace) -> None:
             if a["state"] != "releasing" or datetime.now(KST) - _when(a["releasing_at"]) > RELEASE_WAIT
         ]
         if waiting and rules and rules.mode == "respond":
-            book = Playbook(store, rules, connect(rules, {a["target_type"] for a in waiting}))
+            # 다른 ACL에 있는 IP는 읽지 않으므로, 그것만 있으면 AWS를 준비하지 않는다
+            kinds = {a["target_type"] for a in waiting if rules.covers(a)}
+            book = Playbook(store, rules, connect(rules, kinds))
             for a in waiting:
                 notes[a["action_id"]] = _read_back(book, a)
                 read[a["action_id"]] = store.get_action(f"A-{a['action_id']}")["revision"]
@@ -158,6 +158,8 @@ def _status(args: argparse.Namespace) -> None:
         print(f"판단하지 않은 경보 {left}건, 보내지 않은 알림 {unsent}건")
         # 끝난 조치는 방금 읽어서 끝난 것을 알게 된 것만 보여 준다
         rows = [a for a in store.actions_in(*STATES) if args.all or a["state"] in OPEN or a["action_id"] in notes]
+        if rules and rules.mode == "respond":  # 읽지 않는 조치됨에도 적는다. 엔진이 풀지 않는다
+            notes |= {a["action_id"]: _elsewhere(a) for a in rows if a["state"] in OPEN[1:] and not rules.covers(a)}
         for a in rows:  # 다른 조치를 읽는 동안 바뀌었으면 앞서 적은 말이 지금 상태와 맞지 않는다
             if read.get(a["action_id"], a["revision"]) != a["revision"]:
                 notes[a["action_id"]] = "읽는 사이에 바뀜"
@@ -175,21 +177,32 @@ def _status(args: argparse.Namespace) -> None:
 
 def _read_back(book: Playbook, a: dict) -> str:
     """실제 상태를 한 번 읽고, 표에 적을 말을 돌려준다."""
+    if not book.policy.covers(a):
+        return _elsewhere(a)
     if a["state"] == "active":
         found = book.confirm(a)
-        says = {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음", "changed": "읽는 사이에 바뀜", "too_early": WAIT}
+        wait = f"{too_early(a)}. 잠시 뒤 다시 봐야 함"
+        says = {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음", "changed": "읽는 사이에 바뀜", "too_early": wait}
         return says.get(found, "확인하지 못함")
     before = STATES[a["state"]]
     now = datetime.now(KST)  # 읽기 전에 잰다. 30초 전에 읽은 답을 "확인하지 못함"이라고 하지 않는다
-    done = book.settle(a, 1)
+    done = book.recheck(a)
+    if done is None:
+        return "걸려 있지 않음. 엔진이 다시 요청함"
     after = book.store.get_action(f"A-{a['action_id']}")
     if done and after["state"] != "unknown":
         return f"방금 확인함({before}이었음)"
     if not done and after["revision"] != a["revision"]:
         return "읽는 사이에 바뀜"
-    if just_asked(a, now) or a["doing"] == "release" and just_asked(a, now, "releasing_at"):
-        return WAIT
+    if just_asked(a, now):
+        return f"{too_early(a)}. 잠시 뒤 다시 봐야 함"
+    if a["doing"] == "release" and just_asked(a, now, "releasing_at"):
+        return "해제를 요청한 지 30초가 안 돼 아직 모름. 잠시 뒤 다시 봐야 함"
     return "확인하지 못함"
+
+
+def _elsewhere(a: dict) -> str:
+    return f"다른 네트워크 ACL({a['acl_id'] or '모름'})에 있어 엔진이 확인하거나 풀지 않음"
 
 
 def _line(a: dict, now: datetime, warn: timedelta, notes: dict) -> tuple:
@@ -197,7 +210,7 @@ def _line(a: dict, now: datetime, warn: timedelta, notes: dict) -> tuple:
     note = [notes[a["action_id"]]] if a["action_id"] in notes else []
     if a["state"] in ("active", "unknown", "releasing") and since > warn:
         note.append(f"{warn.total_seconds() // 60:.0f}분 넘게 풀리지 않음")
-    if a["state"] in ("failed", "unknown") and a["error"]:
+    if a["state"] in ("planned", "failed", "unknown") and a["error"]:
         note.append(a["error"])
     ended = a["state"] in ("would_act", "failed", "released")
     return (

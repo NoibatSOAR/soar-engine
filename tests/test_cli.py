@@ -160,6 +160,9 @@ class LiveTest(CommandBase):
         self.policy.write_text(text, encoding="utf-8")
 
     def put(self, state, target, minutes=1, **fields):
+        if fields.get("target_type") == "ip":  # 따로 주지 않으면 지금 설정의 네트워크 ACL에 막은 것이다
+            rules = cli.policy.load(self.policy)
+            fields = {"acl_id": rules.acl_id, "region": rules.region} | fields
         at = stamp(datetime.now(KST) - timedelta(minutes=minutes))
         with self.store.db:
             return self.store._insert("actions", {
@@ -193,6 +196,45 @@ class LiveTest(CommandBase):
         everything = self.status("--all")
         self.assertRegex(everything, r"A-3 +user2 +실패 +- +- +429")
         self.assertRegex(everything, r"A-4 +user3 +했을 것")
+
+    def test_status_says_what_is_in_another_acl(self):
+        """지금 ACL에서 찾아보고 "풀려 있음"이라고 하지 않는다."""
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10, acl_id="acl-aaaaaaaa", region="ap-northeast-2")
+        self.put("unknown", "1.1.1.1", target_type="ip", rule_number=11, doing="block", acl_id=None)
+        for more in ((), ("--check",)):
+            out = self.status("--policy", self.policy, *more)
+            self.assertRegex(out, r"8\.8\.8\.8 +조치됨 .*다른 네트워크 ACL\(acl-aaaaaaaa\)에 있어")
+            self.assertRegex(out, r"1\.1\.1\.1 +결과 불명 .*다른 네트워크 ACL\(모름\)에 있어")
+        self.assertEqual((self.log, self.states()), ([], ["active", "unknown"]))
+
+    def test_status_does_not_connect_for_what_it_does_not_read(self):
+        """다른 ACL에 막은 IP만 있으면 AWS를 준비하지 않는다. 설정이나 키가 없어도 계정은 볼 수 있어야 한다."""
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10, acl_id="acl-aaaaaaaa", region="ap-northeast-2")
+        self.put("unknown", "1.1.1.1", target_type="ip", rule_number=11, doing="block", acl_id=None)
+        self.put("unknown", "user1", doing="block")
+        self.modules["account"].on = {"user1": None}
+        ip = self.modules.pop("ip")
+        out = self.status("--policy", self.policy, "--check")
+        self.assertRegex(out, r"user1 +조치됨 .*방금 확인함")
+        self.assertRegex(out, r"8\.8\.8\.8 +조치됨 .*다른 네트워크 ACL")
+        self.put("active", "9.9.9.9", target_type="ip", rule_number=12)  # 지금 ACL의 것이 섞여 있으면 그것은 읽는다
+        self.modules["ip"], ip.on = ip, {"9.9.9.9": 12}
+        out = self.status("--policy", self.policy, "--check")
+        self.assertRegex(out, r"9\.9\.9\.9 +조치됨 .*방금 확인함")
+        self.assertRegex(out, r"8\.8\.8\.8 +조치됨 .*다른 네트워크 ACL")
+
+    def test_status_does_not_cancel_a_retry(self):
+        """엔진이 곧 다시 요청할 조치를, 보기만 하는 명령이 실패로 닫지 않는다."""
+        at = stamp(datetime.now(KST))
+        self.store.add_event(dict.fromkeys(COLUMNS) | {
+            "alert_id": "1.1", "rule_id": "102002", "kind": "messenger", "target_type": "account", "target_value": "user1",
+            "occurred_at": at, "alerted_at": at, "received_at": at, "file_name": "x", "raw": b"{}",
+        })  # fmt: skip
+        self.put("unknown", "user1", 1, doing="block", alert_ids='["1.1"]')
+        self.put("unknown", "user2", 6, doing="block", alert_ids='["1.1"]')  # 5분이 지나 다시 요청하지 않는다
+        out = self.status("--policy", self.policy)
+        self.assertRegex(out, r"user1 +결과 불명 .*걸려 있지 않음\. 엔진이 다시 요청함")
+        self.assertEqual((self.states(), self.log), (["unknown", "failed"], ["check", "check"]))
 
     def test_status_reads_only_what_is_unsure(self):
         self.put("active", "user1")

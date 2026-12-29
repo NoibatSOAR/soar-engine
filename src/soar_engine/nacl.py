@@ -12,9 +12,12 @@ from botocore.config import Config
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
+    ConnectionError,
     ConnectTimeoutError,
     EndpointConnectionError,
+    HTTPClientError,
     NoCredentialsError,
+    SSLError,
 )
 from botocore.parsers import ResponseParserError
 
@@ -31,15 +34,19 @@ REFUSED = {
     "UnauthorizedOperation", "AuthFailure", "InvalidClientTokenId", "SignatureDoesNotMatch", "RequestExpired",
     "OptInRequired", "RequestLimitExceeded",
 }  # fmt: skip
+# 기다렸다 다시 하면 될 수 있는 오류. AWS 안의 오류(5xx)와 연결 실패도 그렇다.
+# 번호가 이미 있다는 것은 방금 막은 다른 IP가 조회에 아직 안 보인 것이라, 다시 조회하면 다음 번호를 받는다
+AGAIN = {TAKEN, "RequestLimitExceeded"}
 NOT_SENT = (EndpointConnectionError, ConnectTimeoutError, NoCredentialsError)
 
 
 class _Failed(Exception):
-    """요청이 실패함. unchanged는 바뀐 것이 없다고 확실한지다."""
+    """요청이 실패함. unchanged는 바뀐 것이 없다고 확실한지, again은 다시 하면 될 수 있는지다."""
 
-    def __init__(self, error: str, unchanged: bool):
+    def __init__(self, error: str, unchanged: bool, again: bool = False):
         super().__init__(error)
         self.error, self.unchanged = error, unchanged
+        self.retry_after = 0.0 if again else None  # AWS는 기다릴 시간을 알려 주지 않는다. 엔진이 정한 간격을 쓴다
 
 
 def connect(acl_id: str, region: str) -> "NetworkAcl":
@@ -63,7 +70,7 @@ class NetworkAcl:
         try:
             rules = self._rules()
         except _Failed as e:
-            return Result("unreadable", error=e.error)
+            return Result("unreadable", error=e.error, retry_after=e.retry_after)
         # 번호가 작은 규칙부터 맞춰 보므로, 이 주소를 허용하는 규칙보다 뒤에 있는 거부는 막지 못한다
         allowed_at = next((n for n, r in rules.items() if _allows(r, target)), max(rules))
         for n, rule in rules.items():
@@ -87,7 +94,7 @@ class NetworkAcl:
         except _Failed as e:
             if e.error == TAKEN and self.lookup(target).status == "blocked":
                 return Result("already_present")
-            return Result("refused" if e.unchanged else "no_answer", error=e.error)
+            return Result("refused", error=e.error, retry_after=e.retry_after) if e.unchanged else Result("no_answer", error=e.error)
         return Result("accepted")
 
     def check(self, target: str, rule_number: int | None) -> Result:
@@ -139,9 +146,12 @@ class NetworkAcl:
             return getattr(self._ec2, name)(**key, **params)
         except ClientError as e:
             code = str(e.response.get("Error", {}).get("Code") or "모르는 오류")[:80]
-            raise _Failed(code, unchanged=code in REFUSED) from None
+            http = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            again = code in AGAIN or type(http) is int and http >= 500
+            raise _Failed(code, unchanged=code in REFUSED, again=again) from None
         except (BotoCoreError, ResponseParserError) as e:
-            raise _Failed(type(e).__name__, unchanged=isinstance(e, NOT_SENT)) from None
+            again = isinstance(e, (ConnectionError, HTTPClientError)) and not isinstance(e, SSLError)
+            raise _Failed(type(e).__name__, unchanged=isinstance(e, NOT_SENT), again=again) from None
 
 
 def _is_public(target: str) -> bool:
