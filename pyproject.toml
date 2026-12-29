@@ -11,6 +11,7 @@ dependencies = []
 
 [project.scripts]
 soar-engine = "soar_engine.engine:main"
+noibatctl = "soar_engine.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

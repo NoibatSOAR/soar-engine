@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from soar_engine import ingest
+from soar_engine import engine, ingest
 from soar_engine.ingest import Counts, Ingestor, extract
 from soar_engine.store import Store
 
@@ -210,6 +210,9 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(self.ingestor.poll(), Counts(bad=1))
         self.assertEqual(self.rows("raw"), [(first,)])
         self.assertEqual(self.files("error"), ["1.json"])
+        notice = self.store._rows("SELECT * FROM notices")
+        self.assertEqual([(n["reason"], n["target_value"]) for n in notice], [("bad_file", None)])
+        self.assertIn("1.json", notice[0]["body"])
 
     def test_broken_files_do_not_stop_the_rest(self):
         good = load("102002")
@@ -222,6 +225,33 @@ class IngestTest(unittest.TestCase):
         self.put(good, "z.json")
         self.assertEqual(self.ingestor.poll(), Counts(saved=1, bad=len(broken)))
         self.assertEqual(len(self.files("error")), len(broken))
+        bodies = [n["body"] for n in self.store._rows("SELECT body FROM notices")]
+        self.assertEqual((len(bodies), all(b.isprintable() for b in bodies)), (len(broken), True))
+
+    def test_file_set_aside_has_exactly_one_notice(self):
+        """DB가 거절하면 파일을 inbox에 두고, 옮기지 못하면 알림을 되풀이하지 않는다."""
+        self.put(b"{", "a.json")
+        self.store.db.execute("PRAGMA query_only = ON")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.ingestor.poll()
+        self.assertEqual((self.files(), self.files("error")), (["a.json"], []))
+        self.store.db.execute("PRAGMA query_only = OFF")
+        with mock.patch.object(ingest.os, "replace", side_effect=PermissionError):
+            for _ in range(2):
+                self.assertEqual(self.ingestor.poll(), Counts(skipped=1))
+        self.assertEqual(self.ingestor.poll(), Counts(bad=1))
+        self.assertEqual((self.files(), self.files("error")), ([], ["a.json"]))
+        self.assertEqual(len(self.store._rows("SELECT 1 FROM notices")), 1)
+        self.put(b"{", "a.json")  # 이름과 내용이 같아도 다른 때 놓인 파일은 따로 알린다
+        os.utime(self.inbox / "a.json", (0, 0))
+        self.assertEqual(self.ingestor.poll(), Counts(bad=1))
+        self.assertEqual(len(self.store._rows("SELECT 1 FROM notices")), 2)
+
+    def test_notice_is_one_line(self):
+        self.put(load("102002"), "a.json")
+        with mock.patch.object(self.store, "add_event", side_effect=ValueError("첫 줄\n둘째 줄")):
+            self.assertEqual(self.ingestor.poll(), Counts(bad=1))
+        self.assertIn("첫 줄?둘째 줄", self.store._rows("SELECT body FROM notices")[0]["body"])
 
     def test_unsavable_file_does_not_stop_the_rest(self):
         self.put(load("102002"), "a.json")
@@ -332,6 +362,21 @@ class IngestTest(unittest.TestCase):
 
 
 class CommandTest(unittest.TestCase):
+    def test_wrong_db_is_not_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other, new = Path(tmp) / "other.db", Path(tmp) / "new.db"
+            db = sqlite3.connect(other)
+            db.execute("CREATE TABLE notes (x)")
+            db.close()
+            db = sqlite3.connect(new)
+            db.execute("PRAGMA journal_mode=WAL")  # DB를 처음 만들다가 꺼진 모양
+            db.close()
+            before = other.read_bytes()
+            for path, want in ((other, 2), (new, 0), (new, 0)):
+                with self.subTest(path=path.name), self.assertLogs("soar_engine", "INFO"):
+                    self.assertEqual(engine.main(["--inbox", tmp, "--db", str(path), "--once"]), want)
+            self.assertEqual(other.read_bytes(), before)
+
     def test_killed_again_and_again(self):
         """프로세스를 여러 번 강제로 끝내도 경보가 빠지거나 두 번 저장되지 않는다."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,0 +1,209 @@
+"""메신저 API의 응답을 읽는 방법. 서버는 정해 둔 답을 주는 가짜이고, 암호화만 뺀 실제 연결로 주고받는다."""
+
+import http.client
+import http.server
+import json
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from soar_engine import engine, msgacct
+from soar_engine.blocker import Result
+from soar_engine.msgacct import MessengerAccounts
+from tests.test_policy import EXAMPLE, RESPOND
+
+TOKEN = "test-token"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.seen.append((self.command, self.path, self.headers["Authorization"], body))
+        code, payload, *headers = self.server.answer
+        if code == "close":
+            return
+        if code == "wait":
+            self.server.stop.wait(5)
+            return
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        if slow := self.server.slow:
+            self.server.stop.wait(slow)
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(raw)))
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        if slow:
+            self.server.stop.wait(slow)
+        self.wfile.write(raw)
+
+    do_POST = do_GET
+
+    def log_message(self, *_):
+        pass
+
+
+class MsgacctTest(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.seen, self.server.stop = [], threading.Event()
+        self.server.answer, self.server.slow = (200, {}), 0
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.stop.set)
+
+        def plain(host, port, timeout, context):
+            return http.client.HTTPConnection(host, port, timeout=timeout)
+
+        patch = mock.patch.object(msgacct.http.client, "HTTPSConnection", plain)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.api = self.make(self.server.server_port)
+
+    def make(self, port):
+        with mock.patch.object(msgacct.ssl, "create_default_context"):
+            return MessengerAccounts("127.0.0.1", port, Path("x.pem"), TOKEN, 0.3)
+
+    def ask(self, function, *answer):
+        self.server.answer = answer
+        return getattr(self.api, function)("user1")
+
+    def user(self, function, status, role="user", sessions=0):
+        return self.ask(function, 200, {"status": status, "role": role, "session_count": sessions})
+
+    def test_requests(self):
+        self.user("lookup", "active")
+        self.ask("block", 200, {"status": "disabled", "changed": True})
+        self.ask("release", 200, {"status": "active", "changed": True})
+        auth = f"Bearer {TOKEN}"
+        self.assertEqual(self.server.seen, [
+            ("GET", "/engine/users/user1", auth, b""),
+            ("POST", "/engine/users/user1/status", auth, b'{"status": "disabled"}'),
+            ("POST", "/engine/users/user1/status", auth, b'{"status": "active"}'),
+        ])  # fmt: skip
+
+    def test_lookup(self):
+        self.assertEqual(self.user("lookup", "active").status, "not_blocked")
+        self.assertEqual(self.user("lookup", "active", "admin").status, "not_blocked")  # 관리자도 정지 대상이다
+        self.assertEqual(self.user("lookup", "disabled").status, "blocked")
+        self.assertEqual(self.user("lookup", "active", "owner").status, "protected")
+        self.assertEqual(self.user("lookup", "pending"), Result("no_account", error="pending"))
+        self.assertEqual(self.ask("lookup", 404, {"error": "user_not_found"}).status, "no_account")
+        self.assertEqual(self.ask("lookup", 404, {"error": "not_found"}).status, "unreadable")  # 주소가 틀렸다
+
+    def test_check(self):
+        self.assertEqual(self.user("check", "disabled", sessions=0), Result("present", cleared=True))
+        self.assertEqual(self.user("check", "disabled", sessions=2), Result("present", cleared=False))
+        self.assertEqual(self.user("check", "active").status, "absent")
+        self.assertEqual(self.user("check", "pending").status, "unreadable")
+        self.assertEqual(self.ask("check", 404, {"error": "user_not_found"}).status, "unreadable")
+
+    def test_unreadable(self):
+        for answer in ((401, {"error": "unauthorized"}), (429, {}), (503, {"error": "db_unavailable"}), (500, b"<html>"),
+                       (200, b"[]"), (200, {"status": "active"}), (200, b"\xff"), ("close", None), ("wait", None),
+                       (200, {"status": "active", "role": None, "session_count": 0}),
+                       (200, {"status": "disabled", "role": "user", "session_count": False}),
+                       (200, {"status": "active", "role": "user", "session_count": -1}),
+                       (200, {"status": "active", "role": "", "session_count": 0}),
+                       (200, {"status": "gone", "role": "user", "session_count": 0}),
+                       (503, {"error": []})):  # fmt: skip
+            for function in ("lookup", "check"):
+                with self.subTest(answer=answer, function=function):
+                    got = self.ask(function, *answer)
+                    self.assertEqual(got.status, "unreadable")
+                    self.assertTrue(got.error)
+
+    def test_change(self):
+        for function, status, same in (("block", "disabled", "already_present"), ("release", "active", "already_absent")):
+            self.assertEqual(self.ask(function, 200, {"status": status, "changed": True}).status, "accepted")
+            self.assertEqual(self.ask(function, 200, {"status": status, "changed": False}).status, same)
+
+    def test_change_refused_or_unsure(self):
+        refused = [(c, {"error": "x"}) for c in (400, 401, 403, 404, 405, 408, 409, 413, 415, 429, 431)]
+        refused += [(503, {"error": "busy"}), (503, {"error": "exempt_list_unavailable"})]
+        unsure = [(503, {"error": "db_unavailable"}), (503, {}), (500, {"error": "internal_error"}), (500, b""),
+                  (302, {}), ("close", None), ("wait", None), (503, {"error": []}), (503, {"error": {}}),
+                  (200, {}), (200, {"status": "disabled"}), (200, {"status": "pending", "changed": True}),
+                  (200, {"status": ["active"], "changed": 1})]  # fmt: skip
+        for answers, want in ((refused, "refused"), (unsure, "no_answer")):
+            for answer in answers:
+                for function in ("block", "release"):
+                    with self.subTest(answer=answer, function=function):
+                        self.assertEqual(self.ask(function, *answer).status, want)
+
+    def test_retry_after_is_kept_for_the_record(self):
+        got = self.ask("block", 429, {"error": "rate_limited"}, ("Retry-After", "59"))
+        self.assertEqual(got, Result("refused", error="429 rate_limited, 59초 뒤에 다시 받음"))
+
+    def test_not_connected(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))  # 아무도 듣지 않는 포트
+            api = self.make(s.getsockname()[1])
+            self.assertEqual(api.block("user1").status, "refused")  # 보내지 못했으니 바뀐 것이 없다
+            self.assertEqual(api.lookup("user1").status, "unreadable")
+
+    def test_timeout(self):
+        start = time.monotonic()
+        self.ask("block", "wait", None)
+        self.assertLess(time.monotonic() - start, 1.5)
+
+    def test_timeout_is_for_the_whole_answer(self):
+        """머리와 본문이 따로 늦어도 합쳐서 제한 시간을 넘기면 기다리지 않는다."""
+        self.server.slow = 0.2
+        self.assertEqual(self.ask("block", 200, {"status": "disabled", "changed": True}).status, "no_answer")
+        self.server.slow = 0.05
+        self.assertEqual(self.ask("block", 200, {"status": "disabled", "changed": True}).status, "accepted")
+
+    def test_name_is_checked_before_sending(self):
+        for name in ("../alert", "a", "User1", "user1/status", "user1\r\nX: y", ""):
+            with self.subTest(name=name):
+                self.assertEqual(self.api.block(name).status, "refused")
+                self.assertEqual(self.api.release(name).status, "refused")
+                self.assertEqual(self.api.lookup(name).status, "no_account")
+                self.assertEqual(self.api.check(name).status, "unreadable")
+        self.assertEqual(self.server.seen, [])
+
+
+class ConnectTest(unittest.TestCase):
+    """대응 모드로 켤 때 설정이 모자라면 종료 코드 2로 끝난다."""
+
+    def check(self, token, *parts):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.toml"
+            text = EXAMPLE.read_text(encoding="utf-8")
+            for old, new in RESPOND.items():
+                text = text.replace(old, new)
+            path.write_text(text, encoding="utf-8")
+            with mock.patch.dict(os.environ, {engine.TOKEN_ENV: token}), self.assertLogs("soar_engine", "ERROR") as log:
+                self.assertEqual(engine.main(["--policy", str(path), "--check"]), 2)
+        for part in parts:
+            self.assertIn(part, "\n".join(log.output))
+        self.assertNotIn("secret", "\n".join(log.output))
+
+    def test_missing(self):
+        self.check("", "토큰이 비었거나", "IP 차단 모듈")
+        self.check("bad secret\n", "토큰이 비었거나")
+        self.check("secret", "server.pem")
+
+    def test_observe_needs_nothing(self):
+        with mock.patch.object(engine, "connect") as connect, self.assertLogs("soar_engine", "INFO"):
+            self.assertEqual(engine.main(["--policy", str(EXAMPLE), "--check"]), 0)
+        connect.assert_not_called()
+
+    def test_ip_module_is_given_acl_and_region(self):
+        rules = mock.Mock(acl_id="acl-0", region="ap-northeast-2")
+        nacl = mock.Mock()
+        with mock.patch.object(engine.importlib, "import_module", return_value=nacl):
+            self.assertEqual(engine.connect(rules, {"ip"}), {"ip": nacl.connect.return_value})
+        nacl.connect.assert_called_once_with("acl-0", "ap-northeast-2")
+
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,66 @@
+# 대응 정책 예시. 주소와 ID는 모두 만든 값이다.
+# policy.toml로 복사해 실제 값으로 바꿔 쓴다. 실제 파일은 저장소에 올리지 않는다.
+# 칸이 빠지거나 더 있거나 룰이 코드와 맞지 않으면 엔진은 시작하지 않는다.
+# 확인: soar-engine --policy policy.toml --check
+
+name = "웹 공격 대응"
+version = "example"
+
+# observe: 조치하지 않고 "했을 것"만 적는다. 밖으로 아무 요청도 보내지 않는다
+# respond: 실제로 막고 정지한다
+mode = "observe"
+
+[alerts]
+stale_after_s = 300               # 로그에 찍힌 시각부터 이만큼 지난 경보는 기록만 한다
+notice_window_s = 300             # 같은 대상, 같은 이유의 알림을 묶는 시간
+
+# 막거나 풀고 나서 실제로 바뀌었는지 다시 읽는 방법. 첫 번째는 응답을 받은 직후에 읽는다
+[verify]
+attempts = 5
+interval_s = 1.0
+
+# ---- 웹 서버: 외부 IP ----
+[ip]
+max_active = 5                    # 동시에 걸어 두는 차단 수. 넘으면 막지 않고 알린다. 18까지 쓸 수 있다
+                                  # (네트워크 ACL 규칙은 방향마다 기본 20개까지고, 허용 규칙과 기본 거부 규칙이 둘을 쓴다)
+release_after_min = 15            # 막은 것을 확인한 때부터 이만큼 지나면 엔진이 푼다. 계정 정지는 사람만 푼다
+exempt_cidrs = [                  # 막지 않는 주소
+  "192.0.2.10/32",
+  "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+]
+
+[ip.nacl]
+acl_id = ""                       # AWS 네트워크 ACL. 대응 모드에서는 비울 수 없다
+region = ""
+
+[ip.waf]
+rule_ids = [100001, 100002]
+repeat_count = 3                  # 서로 다른 요청이 이만큼
+repeat_window_s = 300             # 이 시간 안에 오면
+action = "block"                  # block 또는 notify
+
+[ip.admin_login]
+rule_id = 100150                  # 횟수는 Wazuh 룰이 센다
+action = "block"
+
+# ---- 메신저: 로그인한 계정 ----
+[messenger]
+auto_suspend_rules = [102002, 102003, 102050]
+notify_only_rules = [102001]      # 로그인하지 않은 접속. 정지할 계정이 없다
+max_suspend = 3                   # 스스로 정지하는 서로 다른 계정 수. 넘으면 정지하지 않고 알린다. 푼 계정도 센다
+suspend_window_s = 900            # 이 시간 안에 정지한 계정만 센다. 정지는 이 시간이 지나도 사람이 풀 때까지 이어진다
+exempt_users = []                 # owner는 적지 않아도 정지하지 않는다
+
+[messenger.api]
+host = ""                         # 대응 모드에서는 비울 수 없다
+port = 8443
+ca_file = ""                      # 메신저 서버의 인증서. 상대 경로는 이 파일이 있는 폴더부터 본다
+timeout_s = 2.0
+
+[messenger.screen_release]
+rule_id = 102005                  # 관리자 화면에서 정지를 푼 경보
+
+# ---- 해제 ----
+[release]
+warn_after_min = 30               # 이만큼 풀리지 않은 조치에 경고를 붙인다. IP는 이것과 ip.release_after_min 가운데 긴 쪽으로 본다
+reasons = ["false_positive", "test", "action_done", "other"]
