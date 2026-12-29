@@ -1212,7 +1212,7 @@ class AlreadyTest(ActBase):
         self.assertEqual([self.again(n) for n in (-5, -3, -4)], [("notify", "still_after")] * 3)
         self.assertEqual(self.log, ["check"])
         self.assertEqual([d["detail"] for d in self.rows("decisions")], ["A-1"] * 3)
-        self.assertEqual(self.again(1), ("notify", "still_after"))  # 읽은 뒤에 난 경보
+        self.assertEqual(self.again(60), ("notify", "still_after"))  # 읽은 뒤에 난 경보
         self.assertEqual(self.log, ["check"] * 2)
 
     def test_ip_is_not_read_again(self):
@@ -1229,7 +1229,7 @@ class AlreadyTest(ActBase):
         self.active_since(10)
         self.again(-5)
         self.account.on.clear()
-        self.assertEqual(self.again(1), ("notify", "released_outside"))
+        self.assertEqual(self.again(60), ("notify", "released_outside"))
 
     def test_alert_while_reading(self):
         """읽는 사이에 난 경보는 그 답이 경보보다 먼저인지 알 수 없으므로 다시 읽는다."""
@@ -1247,8 +1247,24 @@ class AlreadyTest(ActBase):
         self.judge("102050", "user1", during[0])
         self.assertEqual(self.log, ["check"] * 2)
 
-    def test_only_a_sure_answer_is_used_again(self):
-        for answer in (Result("unreadable"), Result("absent"), Result("present", cleared=False)):
+    def test_failed_read_is_not_repeated(self):
+        """메신저가 답하지 않으면 읽을 때마다 몇 초씩 기다린다. 경보마다 읽으면 그동안 다른 대상을 조치하지 못한다."""
+        for state in ("active", "unknown"):
+            with self.subTest(state=state):
+                self.setUp()
+                self.active_since(10)
+                if state == "unknown":
+                    self.unknown("block")
+                self.account.answers["check"] = [Result("unreadable", error="TimeoutError")]
+                self.assertEqual([self.again(n) for n in (-5, -3, -4)], [("notify", "state_unreadable")] * 3)
+                self.assertEqual((self.log, self.action()["state"]), (["check"], state))
+                self.assertEqual(len({d["detail"] for d in self.rows("decisions")}), 1)
+                self.assertNotEqual(self.again(60)[1], "state_unreadable")  # 메신저가 돌아온 뒤에 난 경보
+                self.assertEqual(self.action()["state"], "active")
+
+    def test_unsure_answer_is_not_used_again(self):
+        """시간이 지나면 뜻이 달라지는 답이다."""
+        for answer in (Result("absent"), Result("present", cleared=False)):
             with self.subTest(answer=answer.status):
                 self.setUp()
                 self.active_since(10)
