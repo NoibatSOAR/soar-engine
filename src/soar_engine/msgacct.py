@@ -80,15 +80,17 @@ def _connect(host: str, port: int, until: float) -> socket.socket:
     found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     failed: OSError = TimeoutError()
     for i, (family, kind, proto, _, address) in enumerate(found):
-        sock = socket.socket(family, kind, proto)
+        sock = None
         try:
+            sock = socket.socket(family, kind, proto)  # 서버가 IPv6를 껐으면 여기서 실패한다
             now = time.monotonic()
             _limit(sock, now + (until - now) / (len(found) - i))
             sock.connect(address)
             _limit(sock, until)  # 이어서 TLS를 맞출 때 쓸 시간
             return sock
         except OSError as e:
-            sock.close()
+            if sock:
+                sock.close()
             failed = e
     raise failed
 

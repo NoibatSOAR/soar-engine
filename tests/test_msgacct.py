@@ -1,6 +1,7 @@
 """메신저 API의 응답을 읽는 방법. 서버는 정해 둔 답을 주는 가짜이고, 암호화만 뺀 실제 연결로 주고받는다."""
 
 import contextlib
+import errno
 import http.client
 import http.server
 import json
@@ -237,6 +238,23 @@ class MsgacctTest(unittest.TestCase):
             self.assertEqual(self.api.block("user1").status, "refused")
         self.assertLess(sum(waited), 0.32)  # 주소마다 제한 시간을 새로 세지 않는다
         self.assertEqual(len(self.server.seen), 1)
+
+    def test_next_address_is_tried_when_ipv6_is_off(self):
+        """이름에 IPv6 주소가 먼저 있는데 서버가 IPv6를 껐다. 연결하기도 전에 실패하지만 IPv4로는 닿는다."""
+        find, make = socket.getaddrinfo, socket.socket
+        v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 1, 0, 0))
+
+        def no_v6(family=socket.AF_INET, *args, **more):
+            if family == socket.AF_INET6:
+                raise OSError(errno.EAFNOSUPPORT, "x")
+            return make(family, *args, **more)
+
+        self.server.answer = (200, {"status": "disabled", "changed": True})
+        with (
+            mock.patch.object(socket, "getaddrinfo", lambda *a, **k: [v6, *find(*a, **k)]),
+            mock.patch.object(msgacct.socket, "socket", no_v6),
+        ):
+            self.assertEqual(self.api.block("user1").status, "accepted")
 
     def test_one_request_at_a_time(self):
         """메신저는 2건까지만 받는다. 알림과 계정 요청이 겹치면 noibatctl이 쓸 자리가 없어져 정지가 거절될 수 있다."""
