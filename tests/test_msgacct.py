@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -213,6 +214,45 @@ class MsgacctTest(unittest.TestCase):
             self.assertEqual(self.api.block("user1").status, "refused")
         self.assertEqual(self.server.seen, [])
 
+    def test_next_address_is_tried_when_the_first_is_silent(self):
+        """이름에 주소가 둘이고 앞의 것이 답하지 않는다. 제한 시간을 앞의 것이 다 쓰면 멀쩡한 뒤의 것에 닿지 못한다."""
+        find, real = socket.getaddrinfo, socket.socket.connect
+        waited, dead = [], {"127.0.0.2"}
+
+        def two(host, *args, **more):
+            return find("127.0.0.2", *args, **more) + find("127.0.0.1", *args, **more)
+
+        def connect(sock, address):
+            if address[0] in dead:
+                waited.append(sock.gettimeout())
+                time.sleep(sock.gettimeout())
+                raise TimeoutError
+            real(sock, address)
+
+        self.server.answer = (200, {"status": "disabled", "changed": True})
+        with mock.patch.object(socket, "getaddrinfo", two), mock.patch.object(socket.socket, "connect", connect):
+            self.assertEqual(self.api.block("user1").status, "accepted")
+            dead.add("127.0.0.1")
+            waited.clear()
+            self.assertEqual(self.api.block("user1").status, "refused")
+        self.assertLess(sum(waited), 0.32)  # 주소마다 제한 시간을 새로 세지 않는다
+        self.assertEqual(len(self.server.seen), 1)
+
+    def test_one_request_at_a_time(self):
+        """메신저는 2건까지만 받는다. 알림과 계정 요청이 겹치면 noibatctl이 쓸 자리가 없어져 정지가 거절될 수 있다."""
+        inside, most = [], []
+
+        def send(*_):
+            inside.append(1)
+            most.append(len(inside))
+            time.sleep(0.03)
+            inside.pop()
+            return 200, {"message_id": 7}, "200"
+
+        with mock.patch.object(self.api, "_send_one", send), ThreadPoolExecutor(3) as pool:
+            list(pool.map(self.api.post, ("n-1", "n-2", "n-3"), ("알림",) * 3))
+        self.assertEqual(most, [1, 1, 1])
+
     def test_time_left_is_counted_at_every_read(self):
         self.server.drip = 0.2  # 두 번째 글자는 0.4초에 온다. 제한 시간은 0.3초
         self.server.answer = (200, {"message_id": 7})
@@ -261,6 +301,7 @@ class TrickleTest(unittest.TestCase):
     def took(self, port, tls):
         api = MessengerAccounts.__new__(MessengerAccounts)
         api._address, api._timeout, api._auth, api._tls = ("127.0.0.1", port), 0.3, {}, tls
+        api._one = threading.Lock()
         start = time.monotonic()
         got = api.post("n-1", "알림")
         self.assertIsNone(got.message_id)

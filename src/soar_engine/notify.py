@@ -1,12 +1,14 @@
 """쌓인 알림(notices)을 메신저의 관제 방으로 보낸다.
 
-한 번 불릴 때 메시지 하나만 보낸다. 엔진이 0.5초마다 부르므로 메신저의 한도(10초에 20건)를 넘지 않고, 메신저가
-답하지 않아도 판단과 조치가 요청 하나의 제한 시간보다 오래 밀리지 않는다. 보내지 못한 알림은 DB에 남아 있다가 다시 나간다.
+한 번 불릴 때 메시지 하나만 보낸다. 엔진이 0.5초마다 부르므로 메신저의 한도(10초에 20건)를 넘지 않는다.
+답은 다른 스레드에서 기다리고 다음에 불릴 때 적는다. 메신저가 느려도 판단과 IP 차단이 밀리지 않는다. DB는 엔진의 스레드에서만 쓴다.
+보내지 못한 알림은 DB에 남아 있다가 다시 나간다.
 """
 
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 from soar_engine.msgacct import MessengerAccounts
@@ -22,16 +24,18 @@ ONCE_MAX = 20  # --once에서 한꺼번에 보내는 수. 메신저의 한도와
 
 
 class Notifier:
-    def __init__(self, store: Store, api: MessengerAccounts | None, window: timedelta):
+    def __init__(self, store: Store, api: MessengerAccounts | None, window: timedelta, pool: Executor | None = None):
         """api가 없으면 관찰 모드다. 아무것도 보내지 않는다."""
         self.store, self.api, self.window = store, api, window
         self._before: int | None = store.last_decision()  # 켜지기 전의 마지막 판단. 켜졌다는 알림을 적고 나면 None
+        self._pool = pool or ThreadPoolExecutor(1, "notice")
+        self._asked: tuple[str, int, Future] | None = None  # 보내고 답을 기다리는 것: 이름, 묶는 알림인지, 답
         self._wait_until = 0.0
         self._failing = False
         self._in_a_row = 0
 
     def step(self, stopping: Callable[[], bool] = lambda: False, judged: bool = True) -> bool:
-        """메시지 하나를 보낸다. 보냈으면 True. DB 오류는 그대로 올린다.
+        """앞에 보낸 것의 답이 왔으면 적고 다음 하나를 보낸다. 올라간 것을 적었으면 True. DB 오류는 그대로 올린다.
 
         judged는 이번 바퀴의 수집과 판단이 오류 없이 끝났는지다. 처음으로 그렇게 됐을 때 켜졌다는 알림을 적는다.
         그 전에 적으면 켜면서 본 오래된 경보의 수가 빠진다.
@@ -39,27 +43,43 @@ class Notifier:
         if self._before is not None and judged:
             self.store.add_notice(_started_notice(self.store.count_stale(self._before)))
             self._before = None
-        return False if stopping() else self.send()
+        done = self._collect()
+        if not stopping():
+            self._ask()
+        return self._collect() or done
+
+    def finish(self) -> None:
+        """보내던 것이 있으면 답을 기다려 적는다. 엔진이 꺼질 때 부른다."""
+        self._collect(wait=True)
 
     def drain(self) -> int:
         """지금 보낼 수 있는 것을 모두 보내고 그 수를 돌려준다. 하나라도 못 보내면 멈춘다."""
         sent = 0
-        while sent < ONCE_MAX and self.send():
+        while sent < ONCE_MAX:
+            self._ask()
+            if not self._collect(wait=True):
+                break
             sent += 1
         return sent
 
-    def send(self) -> bool:
-        if not self.api or time.monotonic() < self._wait_until:
-            return False
+    def _ask(self) -> None:
+        if self._asked or not self.api or time.monotonic() < self._wait_until:
+            return
         now = datetime.now(KST)
         rows = self.store.next_notices(stamp(now - self.window), stamp(now), self._in_a_row >= IN_A_ROW)
-        if not rows:
+        if rows:
+            name = rows[0]["sent_as"]
+            self._asked = name, rows[0]["bundle"], self._pool.submit(self.api.post, name, text_of(rows))
+
+    def _collect(self, wait: bool = False) -> bool:
+        """답이 왔으면 적는다. 올라갔으면 True. 적다가 DB 오류가 나면 다음에 같은 이름과 글로 다시 보낸다."""
+        if not self._asked or not (wait or self._asked[2].done()):
             return False
-        name = rows[0]["sent_as"]
-        answer = self.api.post(name, text_of(rows))
+        (name, bundle, future), self._asked = self._asked, None
+        answer = future.result()
         if answer.message_id is not None:
             self.store.close_notices(name, answer.message_id)
-            self._in_a_row = 0 if rows[0]["bundle"] else self._in_a_row + 1
+            self._in_a_row = 0 if bundle else self._in_a_row + 1
             if self._failing:
                 log.info("알림을 다시 보낼 수 있음")
             self._failing = False

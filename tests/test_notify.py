@@ -3,8 +3,9 @@
 import re
 import sqlite3
 import tempfile
+import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -41,6 +42,15 @@ class Room:
         return [re.sub(r"\n알림이 생긴 시각 ../.. ..:..:..\Z", "", t) for t in self.posts.values()]
 
 
+class AtOnce(Executor):
+    """맡긴 일을 그 자리에서 끝낸다. 스레드를 기다리지 않고 보내는 순서만 본다."""
+
+    def submit(self, fn, /, *args, **more):
+        done = Future()
+        done.set_result(fn(*args, **more))
+        return done
+
+
 class NotifyBase(Base):
     def setUp(self):
         super().setUp()
@@ -48,7 +58,7 @@ class NotifyBase(Base):
         self.restart()
 
     def restart(self):
-        self.notifier = Notifier(self.store, self.room, WINDOW)
+        self.notifier = Notifier(self.store, self.room, WINDOW, AtOnce())
         self.notifier._before = None  # 켜졌다는 알림은 따로 본다
 
     def notice(self, body, reason="exempt", target="user1", bundle=1, at=None):
@@ -372,6 +382,29 @@ class StartTest(NotifyBase):
         with turn, self.assertLogs("soar_engine", "ERROR"):
             engine.run(mock.Mock(poll=poll), mock.Mock(step=step), stop, notifier)
         self.assertEqual(self.room.texts, ["[엔진] 엔진이 켜졌습니다. 켜면서 본 경보 1건은 오래되어 기록만 했습니다."])
+
+    def test_slow_messenger_does_not_hold_judging(self):
+        """켜졌다는 알림의 답을 기다리는 동안 온 경보도 바로 판단한다. 끄면 답을 기다려 적는다."""
+        answer, judged, turns = threading.Event(), [], iter(range(3))
+        post = self.room.post
+        self.room.post = lambda *a: (answer.wait(5), post(*a))[1]
+        stop = engine.Stop()
+
+        def wait(_):
+            turn = next(turns)
+            if turn == 0:
+                self.add("102002", "user1", datetime.now(KST))
+            if turn == 2:
+                judged.extend(self.rows("decisions"))
+                self.assertEqual(self.room.asked, [])  # 아직 첫 답을 기다리는 중이고 다음 것을 보내지 않았다
+                answer.set()
+                stop.request()
+
+        with mock.patch.object(stop, "wait", wait):
+            engine.run(mock.Mock(), self.book, stop, Notifier(self.store, self.room, WINDOW))
+        self.assertEqual([d["outcome"] for d in judged], ["would_act"])
+        self.assertEqual(self.room.texts, ["[엔진] 엔진이 켜졌습니다."])
+        self.assertIsNotNone(self.rows("notices")[0]["sent_at"])
 
     def test_failing_messenger_does_not_stop_judging(self):
         self.room.fail = [Posted(error="연결하지 못함")]

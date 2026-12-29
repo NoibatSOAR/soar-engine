@@ -10,6 +10,7 @@ import json
 import re
 import socket
 import ssl
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,24 @@ def _limit(sock: socket.socket, until: float) -> None:
     sock.settimeout(left)
 
 
+def _connect(host: str, port: int, until: float) -> socket.socket:
+    """마감 시각까지 TCP로 연결한다. 이름에 주소가 여럿이면 남은 시간을 나눠, 앞의 주소가 답하지 않아도 뒤의 주소를 써 본다."""
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    failed: OSError = TimeoutError()
+    for i, (family, kind, proto, _, address) in enumerate(found):
+        sock = socket.socket(family, kind, proto)
+        try:
+            now = time.monotonic()
+            _limit(sock, now + (until - now) / (len(found) - i))
+            sock.connect(address)
+            _limit(sock, until)  # 이어서 TLS를 맞출 때 쓸 시간
+            return sock
+        except OSError as e:
+            sock.close()
+            failed = e
+    raise failed
+
+
 def _one_of(value: object, known: set[str]) -> bool:
     return isinstance(value, str) and value in known
 
@@ -85,6 +104,8 @@ class MessengerAccounts:
         self._address, self._timeout = (host, port), timeout_s
         self._auth = {"Authorization": f"Bearer {token}"}
         self._tls = ssl.create_default_context(cafile=str(ca_file))
+        # 알림은 다른 스레드에서 보낸다. 메신저는 한 번에 2건만 받고 넘으면 거절하므로, noibatctl의 몫을 남기려고 하나씩 보낸다
+        self._one = threading.Lock()
 
     def lookup(self, target: str) -> Result:
         user = self._read(target)
@@ -161,27 +182,21 @@ class MessengerAccounts:
         return Result("refused" if refused else "no_answer", error=error)
 
     def _send(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict, str]:
+        with self._one:
+            return self._send_one(method, path, body)
+
+    def _send_one(self, method: str, path: str, body: dict | None) -> tuple[int, dict, str]:
         """요청 하나. (응답 코드, 본문, 오류 이름)을 돌려준다.
 
-        연결부터 답을 다 읽을 때까지 제한 시간 하나로 센다. 엔진은 한 번에 하나씩 하기 때문에 그동안 다른 조치도 멈춘다.
-        서버의 이름을 주소로 바꾸는 시간만은 끊지 못한다. 그러다 제한 시간이 지났으면 요청을 보내지 않는다.
+        이름 찾기부터 답을 다 읽을 때까지 제한 시간 하나로 센다. 엔진은 한 번에 하나씩 하기 때문에 그동안 다른 조치도 멈춘다.
+        이름 찾기만은 도중에 끊지 못한다. 그러다 제한 시간이 지났으면 요청을 보내지 않는다.
         """
         until = time.monotonic() + self._timeout
         data = None if body is None else json.dumps(body)
         headers = self._auth | ({"Content-Type": "application/json"} if data else {})
         conn = http.client.HTTPSConnection(*self._address, timeout=self._timeout, context=self._tls)
-        open_socket, response = conn._create_connection, None
-
-        def opened(*args: object, **more: object) -> socket.socket:
-            sock = open_socket(*args, **more)
-            try:
-                _limit(sock, until)  # 이어서 TLS를 맞출 때 쓸 시간
-            except TimeoutError:
-                sock.close()
-                raise
-            return sock
-
-        conn._create_connection = opened
+        conn._create_connection = lambda address, *_: _connect(*address, until)
+        response = None
         try:
             try:
                 conn.connect()

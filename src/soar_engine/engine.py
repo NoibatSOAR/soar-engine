@@ -55,6 +55,8 @@ def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop, notifier: Not
                 log.error("저장하지 못함. %.0f초 뒤 다시 함: %s: %s", RETRY_S, type(e).__name__, e)
                 wait = RETRY_S
         stop.wait(wait)
+    if notifier:
+        notifier.finish()
 
 
 def connect(rules: policy.Policy, kinds: set[str]) -> dict[str, BlockModule]:
