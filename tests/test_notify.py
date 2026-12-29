@@ -396,7 +396,7 @@ class StartTest(NotifyBase):
                 self.add("102002", "user1", datetime.now(KST))
             if turn == 2:
                 judged.extend(self.rows("decisions"))
-                self.assertEqual(self.room.asked, [])  # 아직 첫 답을 기다리는 중이고 다음 것을 보내지 않았다
+                self.assertEqual(self.room.asked, [])  # 아직 첫 답을 기다리는 중이다
                 answer.set()
                 stop.request()
 
@@ -404,6 +404,7 @@ class StartTest(NotifyBase):
             engine.run(mock.Mock(), self.book, stop, Notifier(self.store, self.room, WINDOW))
         self.assertEqual([d["outcome"] for d in judged], ["would_act"])
         self.assertEqual(self.room.texts, ["[엔진] 엔진이 켜졌습니다."])
+        self.assertEqual(len(self.room.asked), 1)  # 기다리는 동안 같은 것을 또 보내지 않았다
         self.assertIsNotNone(self.rows("notices")[0]["sent_at"])
 
     def test_failing_messenger_does_not_stop_judging(self):
