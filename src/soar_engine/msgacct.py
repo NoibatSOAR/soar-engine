@@ -4,13 +4,12 @@
 모듈의 약속(blocker.BlockModule)과 같은 모양이고, 계정에는 규칙 번호가 없어 rule_number는 쓰지 않는다.
 """
 
-import contextlib
 import http.client
+import io
 import json
 import re
 import socket
 import ssl
-import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +47,31 @@ class _NoAnswer(Exception):
     """요청을 보냈지만 응답을 끝까지 받지 못함. 응답 코드는 받았으면 status에 있다."""
 
     status: int | None = None
+
+
+class _Until(io.RawIOBase):
+    """마감 시각(until)까지만 읽는 연결. 소켓의 제한 시간은 읽을 때마다 새로 세서, 답을 조금씩 흘리는 서버를 만나면 끝나지 않는다."""
+
+    def __init__(self, sock: socket.socket, until: float):
+        self._sock, self._until = sock, until
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: memoryview) -> int:
+        _limit(self._sock, self._until)
+        return self._sock.recv_into(buffer)
+
+    def makefile(self, _mode: str) -> io.BufferedReader:  # HTTPResponse가 소켓에서 부르는 하나
+        return io.BufferedReader(self)
+
+
+def _limit(sock: socket.socket, until: float) -> None:
+    """남은 시간만큼만 기다리게 한다. 이미 지났으면 TimeoutError."""
+    left = until - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    sock.settimeout(left)
 
 
 def _one_of(value: object, known: set[str]) -> bool:
@@ -97,7 +121,7 @@ class MessengerAccounts:
         except _NotSent as e:
             return Posted(error=str(e))
         except _NoAnswer as e:  # 거절한다는 코드를 받았으면 본문이 오지 않아도 거절이다
-            return Posted(error=f"{e.status or ''} {e}".strip(), never=e.status in NEVER)
+            return Posted(error=str(e), never=e.status in NEVER)
         if status == 200:
             number = body.get("message_id")
             known = type(number) is int and 0 < number < 2**63  # DB에 넣을 수 있는 수
@@ -126,8 +150,8 @@ class MessengerAccounts:
             status, body, error = self._send("POST", f"/engine/users/{name}/status", {"status": to})
         except _NotSent as e:
             return Result("refused", error=str(e))
-        except _NoAnswer as e:
-            return Result("no_answer", error=str(e))
+        except _NoAnswer as e:  # 503은 바꾸기 전에 거절한 것인지 본문을 봐야 안다
+            return Result("refused" if e.status in REFUSED else "no_answer", error=str(e))
         if status == 200:
             if body.get("status") != to or type(body.get("changed")) is not bool:
                 return Result("no_answer", error="모르는 응답")
@@ -139,54 +163,46 @@ class MessengerAccounts:
     def _send(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict, str]:
         """요청 하나. (응답 코드, 본문, 오류 이름)을 돌려준다.
 
-        제한 시간이 지나면 연결을 끊는다. 소켓의 제한 시간은 읽을 때마다 새로 세므로, 답을 조금씩 흘려 보내는 서버를
-        만나면 끝나지 않는다. 엔진은 한 번에 하나씩 하기 때문에 그동안 다른 조치도 멈춘다.
+        연결부터 답을 다 읽을 때까지 제한 시간 하나로 센다. 엔진은 한 번에 하나씩 하기 때문에 그동안 다른 조치도 멈춘다.
+        서버의 이름을 주소로 바꾸는 시간만은 끊지 못한다. 그러다 제한 시간이 지났으면 요청을 보내지 않는다.
         """
         until = time.monotonic() + self._timeout
         data = None if body is None else json.dumps(body)
         headers = self._auth | ({"Content-Type": "application/json"} if data else {})
         conn = http.client.HTTPSConnection(*self._address, timeout=self._timeout, context=self._tls)
-        open_socket, line, response = conn._create_connection, [], None
+        open_socket, response = conn._create_connection, None
 
-        def keep(*args: object, **more: object) -> socket.socket:
-            made = open_socket(*args, **more)
-            line.append(made.dup())  # TLS로 감싸면 처음 소켓은 쓸 수 없게 된다. 암호를 맞추는 동안에도 끊으려고 하나 더 둔다
-            return made
+        def opened(*args: object, **more: object) -> socket.socket:
+            sock = open_socket(*args, **more)
+            try:
+                _limit(sock, until)  # 이어서 TLS를 맞출 때 쓸 시간
+            except TimeoutError:
+                sock.close()
+                raise
+            return sock
 
-        def cut() -> None:
-            for s in line:
-                with contextlib.suppress(OSError):  # 이미 끊겼다
-                    s.shutdown(socket.SHUT_RDWR)
-
-        conn._create_connection = keep
-        timer = threading.Timer(self._timeout, cut)
-        timer.daemon = True
-        timer.start()
+        conn._create_connection = opened
         try:
             try:
                 conn.connect()
+                _limit(conn.sock, until)
             except OSError as e:  # 인증서가 맞지 않는 것과 시간 초과도 OSError다
                 raise _NotSent(f"연결하지 못함: {type(e).__name__}") from e
             try:
-                sock = conn.sock  # 응답의 머리를 읽고 나면 conn.sock은 비어 있을 수 있다
-                sock.settimeout(max(0.1, until - time.monotonic()))
                 conn.request(method, path, data, headers)
-                response = conn.getresponse()
-                sock.settimeout(max(0.1, until - time.monotonic()))
-                status, raw = response.status, response.read(MAX_BODY)
-                if response.length and time.monotonic() >= until:
-                    raise TimeoutError
+                response = http.client.HTTPResponse(_Until(conn.sock, until), method=method)
+                response.begin()
+                raw = response.read(MAX_BODY)
             except (OSError, http.client.HTTPException) as e:
-                lost = _NoAnswer(f"응답 없음: {type(e).__name__}")
-                lost.status = response and response.status
+                status = response.status if response and isinstance(response.status, int) else None
+                lost = _NoAnswer(f"{status or ''} 응답 없음: {type(e).__name__}".strip())
+                lost.status = status
                 raise lost from e
         finally:
-            timer.cancel()
             if response:
                 response.close()
             conn.close()
-            for s in line:
-                s.close()
+        status = response.status
         try:
             answer = json.loads(raw)
         except (ValueError, RecursionError):

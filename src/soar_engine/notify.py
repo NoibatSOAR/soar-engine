@@ -1,7 +1,7 @@
 """쌓인 알림(notices)을 메신저의 관제 방으로 보낸다.
 
 한 번 불릴 때 메시지 하나만 보낸다. 엔진이 0.5초마다 부르므로 메신저의 한도(10초에 20건)를 넘지 않고, 메신저가
-답하지 않아도 판단과 조치가 제한 시간보다 오래 밀리지 않는다(msgacct가 제한 시간에 연결을 끊는다). 보내지 못한 알림은 DB에 남아 있다가 다시 나간다.
+답하지 않아도 판단과 조치가 요청 하나의 제한 시간보다 오래 밀리지 않는다. 보내지 못한 알림은 DB에 남아 있다가 다시 나간다.
 """
 
 import logging
@@ -86,7 +86,8 @@ def text_of(rows: list[dict]) -> str:
         targets = list(dict.fromkeys(r["target_value"] for r in reversed(rows) if r["target_value"]))
         if rows[0]["reason"] == "limit" and len(targets) > 1:  # 사람이 봐야 한다. 늦게 나가면 그 사이에 조치된 것도 있다
             names = ", ".join(targets[:TARGETS]) + (" 등" if len(targets) > TARGETS else "")
-            more += f"\n그때 조치하지 않은 대상 {len(targets)}개: {names}. 지금 상태는 noibatctl status로 확인하세요."
+            where = "AWS 네트워크 ACL" if rows[0]["target_type"] == "ip" else "메신저 관리자 화면"  # noibatctl에는 조치한 것만 나온다
+            more += f"\n그때 조치하지 않은 대상 {len(targets)}개: {names}. 지금 상태는 {where}에서 확인하세요."
     body = rows[-1]["body"]
     room = MAX_TEXT - len(more)
     return (body if len(body) <= room else body[: room - 1] + "…") + more

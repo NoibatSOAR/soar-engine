@@ -162,8 +162,8 @@ class MsgacctTest(unittest.TestCase):
         self.assertEqual(json.loads(body), {"alert_id": "n-1", "body": "알림"})
         for code in (400, 409, 413):
             self.assertTrue(post(code, {"error": "x"}).never)
-        for answer in ((401, {}), (404, {}), (429, {}), (500, b""), (503, {}), (200, {}), (200, {"message_id": True}), (200, {"message_id": 2**63}),
-                       ("close", None), ("wait", None)):  # fmt: skip
+        for answer in ((401, {}), (404, {}), (429, {}), (500, b""), (503, {}), (200, {}), (200, {"message_id": True}),
+                       (200, {"message_id": 2**63}), ("close", None), ("wait", None)):  # fmt: skip
             with self.subTest(answer=answer):
                 got = post(*answer)
                 self.assertEqual((got.message_id, got.never), (None, False))
@@ -196,6 +196,29 @@ class MsgacctTest(unittest.TestCase):
         self.assertTrue(got.error.startswith("409 "))
         self.server.answer = (503, {"error": "busy"})
         self.assertFalse(self.api.post("n-1", "알림").never)
+        for function in ("block", "release"):  # 결과 불명으로 보면 정지하지 않은 계정이 정지 상한에 들어간다
+            for code, status in ((403, "refused"), (429, "refused"), (503, "no_answer"), (200, "no_answer")):
+                with self.subTest(function=function, code=code):
+                    self.assertEqual(self.ask(function, code, {"error": "x"}).status, status)
+
+    def test_nothing_is_sent_after_the_time_is_up(self):
+        """이름을 찾는 데 제한 시간을 다 썼으면 요청하지 않는다. 보내면 답을 기다릴 시간이 없어 결과를 모르게 된다."""
+        find = socket.getaddrinfo
+
+        def slow(*args, **more):
+            time.sleep(0.35)
+            return find(*args, **more)
+
+        with mock.patch.object(socket, "getaddrinfo", slow):
+            self.assertEqual(self.api.block("user1").status, "refused")
+        self.assertEqual(self.server.seen, [])
+
+    def test_time_left_is_counted_at_every_read(self):
+        self.server.drip = 0.2  # 두 번째 글자는 0.4초에 온다. 제한 시간은 0.3초
+        self.server.answer = (200, {"message_id": 7})
+        start = time.monotonic()
+        self.assertIsNone(self.api.post("n-1", "알림").message_id)
+        self.assertLess(time.monotonic() - start, 0.38)
 
     def test_slow_trickle_is_cut_off(self):
         """제한 시간 안에 조금씩 계속 오는 답. 읽을 때마다 시간을 새로 세면 끝나지 않는다."""
@@ -239,17 +262,19 @@ class TrickleTest(unittest.TestCase):
         api = MessengerAccounts.__new__(MessengerAccounts)
         api._address, api._timeout, api._auth, api._tls = ("127.0.0.1", port), 0.3, {}, tls
         start = time.monotonic()
-        self.assertIsNone(api.post("n-1", "알림").message_id)
-        self.assertLess(time.monotonic() - start, 1.0)
+        got = api.post("n-1", "알림")
+        self.assertIsNone(got.message_id)
+        self.assertLess(time.monotonic() - start, 0.6)
+        return got
 
     def test_headers(self):
-        port = self.serve(b"HTTP/1.1 200 OK\r\nX: ", b"y")
+        port = self.serve(b"HTTP/1.1 409 Conflict\r\nX: ", b"y")
 
         def plain(host, port, timeout, context):
             return http.client.HTTPConnection(host, port, timeout=timeout)
 
         with mock.patch.object(msgacct.http.client, "HTTPSConnection", plain):
-            self.took(port, None)
+            self.assertTrue(self.took(port, None).never)  # 코드는 받았으므로 거절이다
 
     def test_tls_handshake(self):
         self.took(self.serve(b"\x16\x03\x03\x40\x00\x02", b"\x00"), ssl.create_default_context())

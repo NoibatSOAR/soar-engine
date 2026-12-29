@@ -125,7 +125,7 @@ class NotifyTest(NotifyBase):
         self.assertEqual(self.notifier.drain(), 1)
         self.assertIn("알림 301건을 묶음", self.room.texts[0])
         self.assertIn("그때 조치하지 않은 대상 300개: user299, user298,", self.room.texts[0])
-        self.assertIn("user290 등. 지금 상태는", self.room.texts[0])
+        self.assertIn("user290 등. 지금 상태는 메신저 관리자 화면에서", self.room.texts[0])
         self.assertLess(len(self.room.texts[0]), MAX_TEXT)
 
     def test_limit_of_ip_and_account_are_apart(self):
@@ -239,6 +239,20 @@ class NotifyTest(NotifyBase):
         self.notice("나")
         self.assertTrue(self.notifier.step())
 
+    def test_clock_that_went_back_among_many_sent(self):
+        """되돌아간 시각의 바로 앞에 보낸 것이 있어도, 마지막에 보낸 것이 미래면 기다리지 않는다."""
+        now = datetime.now(KST)
+        for minutes in (-1, 4, 60):
+            self.notice("가")
+            self.notifier.step()
+            with self.store.db:
+                last = "(SELECT max(notice_id) FROM notices)"
+                self.store.db.execute(f"UPDATE notices SET sent_at = ? WHERE notice_id = {last}", (stamp(now + timedelta(minutes=minutes)),))
+            self.notifier.window = timedelta(0)
+        self.notifier.window = WINDOW
+        self.notice("나")
+        self.assertTrue(self.notifier.step())
+
     def test_action_results_do_not_starve_the_rest(self):
         self.notice("상한", reason="limit")
         for i in range(IN_A_ROW + 5):
@@ -246,6 +260,31 @@ class NotifyTest(NotifyBase):
             self.notifier.step()
         self.assertEqual(self.room.texts.index("상한"), IN_A_ROW)
         self.assertEqual(self.room.texts[IN_A_ROW + 1], f"실패 {IN_A_ROW}")
+
+    def test_waiting_costs_the_same_however_many_were_sent(self):
+        """묶는 시간을 기다리는 동안 0.5초마다 본다. 보낸 알림이 많아도 읽는 양이 같고 잠그지 않는다."""
+
+        def work():
+            steps, asked = [], []
+            self.store.db.set_progress_handler(lambda: steps.append(1), 10)
+            self.store.db.set_trace_callback(asked.append)
+            self.assertFalse(self.notifier.step())
+            self.store.db.set_progress_handler(None, 0)
+            self.store.db.set_trace_callback(None)
+            self.assertFalse([sql for sql in asked if sql.startswith("BEGIN")])
+            return len(steps)
+
+        self.notice("가")
+        self.notifier.step()
+        self.notice("나")
+        few = work()
+        with self.store.db:
+            self.store.db.executemany(
+                "INSERT INTO notices (created_at, reason, target_type, target_value, body, bundle, sent_as, sent_at)"
+                " SELECT created_at, reason, target_type, target_value, body, bundle, ?, sent_at FROM notices WHERE body = '가' LIMIT 1",
+                [(f"n-{i}",) for i in range(3000)],
+            )
+        self.assertLess(work(), few + 10)
 
     def test_reads_only_what_is_waiting(self):
         """보낸 알림이 쌓여도 느려지지 않게 색인으로 찾는다. 보낼 것이 없으면 잠그지 않는다."""
@@ -388,6 +427,7 @@ class OldDbTest(unittest.TestCase):
         con.execute("DROP INDEX unsent_notices")
         con.execute("DROP INDEX notice_bundles")
         con.execute("DROP INDEX sent_notices")
+        con.execute("DROP INDEX going_notices")
         for c in NOTICE_ADDED:
             con.execute(f"ALTER TABLE notices DROP COLUMN {c}")
         con.commit()

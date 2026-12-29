@@ -175,8 +175,9 @@ OBSERVING = "관찰 모드"
 # 위의 칸을 쓰므로 칸을 더한 다음에 만든다
 NOTICE_INDEXES = (
     f"CREATE INDEX IF NOT EXISTS unsent_notices ON notices ({BUNDLE}, notice_id) WHERE {UNSENT}",
+    f"CREATE INDEX IF NOT EXISTS going_notices ON notices (sent_as) WHERE {UNSENT} AND sent_as IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS sent_notices ON notices (sent_as) WHERE sent_as IS NOT NULL",
-    f"CREATE INDEX IF NOT EXISTS notice_bundles ON notices ({BUNDLE}, sent_at)",
+    f"CREATE INDEX IF NOT EXISTS notice_bundles ON notices ({BUNDLE}, notice_id) WHERE sent_at IS NOT NULL",
 )
 
 COLUMNS = (
@@ -522,27 +523,30 @@ class Store:
         """다음에 한 번에 보낼 알림들. 보낼 것이 없으면 빈 목록.
 
         보내다가 끝나지 않은 것이 있으면 그것을 그대로 다시 준다. 같은 이름과 글로 보내야 메신저가 한 번만 올린다.
-        없으면 새로 고른다. 묶는 알림은 앞의 것을 before보다 늦게 보냈으면 아직 주지 않는다. now보다 뒤에 보냈다고 적힌
-        것은 서버의 시계가 뒤로 간 것이라 보지 않는다. bundled_first가 아니면 묶지 않는 것이 먼저다.
+        없으면 새로 고른다. 묶는 알림은 앞의 것을 before보다 늦게 보냈으면 아직 주지 않는다. 마지막에 보낸 시각이 now보다
+        뒤면 서버의 시계가 뒤로 간 것이라 기다리지 않는다. bundled_first가 아니면 묶지 않는 것이 먼저다.
+        보낼 것을 찾은 다음에만 잠근다. 0.5초마다 불리므로 그러지 않으면 noibatctl이 기다리게 된다.
         """
-        if not self._row(f"SELECT 1 FROM notices WHERE {UNSENT} LIMIT 1"):
-            return []  # 보낼 것이 없을 때는 noibatctl이 기다리지 않게 잠그지 않는다
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            going = self._row(f"SELECT sent_as FROM notices WHERE {UNSENT} AND sent_as IS NOT NULL LIMIT 1")
-            if not going:
-                pick = self._row(
-                    f"SELECT {BUNDLE} AS name FROM notices WHERE {UNSENT} GROUP BY name"
-                    f" HAVING coalesce((SELECT max(s.sent_at) FROM notices s WHERE {BUNDLE} = name AND s.sent_at <= ?), '') <= ?"
-                    f" ORDER BY min(bundle) {'DESC' if bundled_first else ''}, min(notice_id) LIMIT 1",
-                    (now, before),
-                )
-                if not pick:
-                    return []
-                # DB를 새로 만들면 번호가 1부터 다시 시작한다. 메신저가 앞의 알림과 섞지 않게 겹치지 않는 이름을 쓴다
-                going = {"sent_as": f"n-{uuid.uuid4().hex}"}
+        # 색인을 적지 않으면 SQLite가 sent_notices를 골라 이미 보낸 것까지 모두 읽는다
+        going = self._row(f"SELECT sent_as FROM notices INDEXED BY going_notices WHERE {UNSENT} AND sent_as IS NOT NULL LIMIT 1")
+        if not going:
+            pick = self._row(
+                f"WITH waiting AS (SELECT {BUNDLE} AS name, min(bundle) AS kind, min(notice_id) AS first"
+                f" FROM notices WHERE {UNSENT} GROUP BY 1),"
+                f" with_last AS (SELECT *, (SELECT sent_at FROM notices WHERE {BUNDLE} = name AND sent_at IS NOT NULL"
+                " ORDER BY notice_id DESC LIMIT 1) AS last FROM waiting)"
+                " SELECT name FROM with_last WHERE last IS NULL OR last <= ? OR last > ?"
+                f" ORDER BY kind {'DESC' if bundled_first else ''}, first LIMIT 1",
+                (before, now),
+            )
+            if not pick:
+                return []
+            # DB를 새로 만들면 번호가 1부터 다시 시작한다. 메신저가 앞의 알림과 섞지 않게 겹치지 않는 이름을 쓴다
+            going = {"sent_as": f"n-{uuid.uuid4().hex}"}
+            with self.db:
                 self.db.execute(
-                    f"UPDATE notices SET sent_as = ? WHERE {UNSENT} AND {BUNDLE} = ?", (going["sent_as"], pick["name"])
+                    f"UPDATE notices SET sent_as = ? WHERE {UNSENT} AND sent_as IS NULL AND {BUNDLE} = ?",
+                    (going["sent_as"], pick["name"]),
                 )
         return self._rows("SELECT * FROM notices WHERE sent_as = ? ORDER BY notice_id", (going["sent_as"],))
 
