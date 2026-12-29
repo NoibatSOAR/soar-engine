@@ -63,20 +63,22 @@ def call(function: Callable[..., Result], *args: object, broken: str) -> Result:
         return function(*args)
     except Exception as e:
         name = type(e).__name__
-        log.error("차단 모듈에서 예외가 남: %s (%s)", name, where(e))
+        log.error("차단 모듈에서 예외가 남: %s (%s)", name, where(e, skip=1))
         return Result(broken, error=name)
 
 
-def where(e: BaseException) -> str:
+def where(e: BaseException, skip: int = 0) -> str:
     """예외가 난 곳의 파일 이름과 줄 번호. 라이브러리 안에서 났으면 그것을 부른 엔진의 줄이다.
+
+    skip은 앞에서 뺄 줄 수다. call처럼 늘 같은 줄에서 남의 함수를 부르는 곳은 그 줄을 적어도 알 수 있는 것이 없다.
 
     예외의 글에는 계정 ID 같은 것이 들어 있을 수 있어, 예상 밖의 예외는 종류와 이것만 남긴다.
     """
-    frames = traceback.extract_tb(e.__traceback__)
+    frames = traceback.extract_tb(e.__traceback__)[skip:]
     if not frames:
         return "위치 모름"
-    ours = [f for f in frames[1:] if Path(f.filename).parent == Path(__file__).parent]
-    mine = ours or [f for f in frames[1:] if f.filename == frames[1].filename] or frames
+    ours = [f for f in frames if Path(f.filename).parent == Path(__file__).parent]
+    mine = ours or [f for f in frames if f.filename == frames[0].filename]
     return f"{Path(mine[-1].filename).name}:{mine[-1].lineno}"
 
 

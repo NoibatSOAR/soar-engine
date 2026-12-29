@@ -142,7 +142,9 @@ def _status(args: argparse.Namespace) -> None:
             if a["state"] != "releasing" or datetime.now(KST) - _when(a["releasing_at"]) > RELEASE_WAIT
         ]
         if waiting and rules and rules.mode == "respond":
-            book = Playbook(store, rules, connect(rules, {a["target_type"] for a in waiting}))
+            # 다른 ACL에 있는 IP는 읽지 않으므로, 그것만 있으면 AWS를 준비하지 않는다
+            kinds = {a["target_type"] for a in waiting if rules.covers(a)}
+            book = Playbook(store, rules, connect(rules, kinds))
             for a in waiting:
                 notes[a["action_id"]] = _read_back(book, a)
                 read[a["action_id"]] = store.get_action(f"A-{a['action_id']}")["revision"]

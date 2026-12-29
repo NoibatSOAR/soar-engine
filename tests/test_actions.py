@@ -703,6 +703,28 @@ class RetryTest(ActBase):
             self.waited()
         self.assertEqual((self.action()["state"], self.log.count("block")), ("unknown", 2))
 
+    def test_long_wait_does_not_stop_the_reading(self):
+        """답을 못 받은 조치는 메신저가 아무리 오래 기다리라고 해도 5분 뒤에는 다시 읽는다."""
+        self.account.answers["block"] = [LOST, replace(BUSY, retry_after=999999.0)]
+        self.suspend()
+        self.waited()
+        self.book.step()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log.count("block")), ("unknown", 2))
+        self.log.clear()
+        self.pass_time(299)
+        self.book.step()
+        self.assertEqual(self.log, [])
+        self.pass_time(1)
+        self.book.step()
+        self.assertEqual(self.log[0], "check")
+
+    def test_action_without_alerts_goes_on(self):
+        self.put_action("planned", "user1", kind="account", at=datetime.now(KST), alert_ids="[]")
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.told("error")), ("active", []))
+
     def test_number_went_to_another_ip(self):
         """답을 못 받은 사이 그 번호로 다른 IP를 막았다. 새 번호를 받아 막는다."""
         self.ip.answers["block"] = [LOST]
@@ -809,6 +831,16 @@ class BrokenTest(ActBase):
         self.pass_time(60)
         self.book.step()
         self.assertEqual(self.action()["state"], "active")
+
+    def test_error_says_what_was_being_done(self):
+        for state, doing, want in (("unknown", "release", "차단 해제를"), ("unknown", "block", "차단을"),
+                                   ("releasing", None, "차단 해제를"), ("requested", None, "차단을")):  # fmt: skip
+            with self.subTest(state=state, doing=doing), self.assertLogs("soar_engine.playbook", "ERROR"):
+                self.put_action(state, IP, rule_number=10, doing=doing)
+                self.book._broke(self.action(), RuntimeError())
+                self.assertIn(f"{want} 다루다가", self.last("notices")["body"])
+                with self.store.db:  # 같은 대상에 끝나지 않은 조치는 하나만 둘 수 있다
+                    self.store.db.execute("UPDATE actions SET state = 'released'")
 
     def test_db_error_is_not_swallowed(self):
         """DB에 닿지 못한 것은 조치의 탓이 아니다. 엔진의 반복이 쉬었다가 다시 한다."""

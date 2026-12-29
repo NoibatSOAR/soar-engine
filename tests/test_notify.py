@@ -379,8 +379,9 @@ class BrokenTest(NotifyBase):
         self.notice("알림")
         self.notifier._pool = ThreadPoolExecutor(1)
         with mock.patch("threading.Thread.start", side_effect=RuntimeError("can't start new thread")):
-            with self.assertLogs("soar_engine.notify", "ERROR"):
+            with self.assertLogs("soar_engine.notify", "ERROR") as logs:
                 self.turns(BROKEN_MAX * 3)
+        self.assertRegex(logs.output[0], r"RuntimeError \(notify\.py:\d+\)")  # 라이브러리의 줄이 아니라 부른 줄
         self.assertEqual(self.room.asked, [])
         self.notifier.step()
         self.notifier.finish()

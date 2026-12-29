@@ -406,7 +406,8 @@ class Playbook:
             fields["doing"] = None  # 그 번호에 다른 IP가 들어갔으니 앞의 요청은 걸리지 않았다. 새 번호로 처음부터 한다
         elif a["doing"]:  # 답을 못 받은 요청이 앞에 있다. 상태를 읽어 보고 다시 요청해야 한다
             self.store.change_state(a, "unknown", error=error)
-            return max(AGAIN_S, result.retry_after)
+            # 메신저가 아주 긴 시간을 알려 줘도 상태는 계속 읽는다
+            return min(max(AGAIN_S, result.retry_after), self.policy.stale_after.total_seconds())
         until, note = _time(a["planned_at"]) + self.policy.stale_after, None
         if a["error"] is None:
             text = f"[다시 하는 중] {{}} 아직 하지 못했습니다. {error}. {until.astimezone(KST):%H:%M:%S}까지 다시 합니다."
@@ -523,7 +524,7 @@ class Playbook:
             raise e
         why = f"{type(e).__name__}, {where(e)}"
         log.error("조치를 다루다가 오류: A-%d (%s)", a["action_id"], why)
-        doing = "release" if a["state"] in ("active", "releasing") else "block"
+        doing = "release" if a["state"] == "active" else _doing(a)  # 조치됨을 다루는 것은 풀 때뿐이다
         text = f"[오류] {{}} 다루다가 오류가 났습니다({why}). {AGAIN_S:.0f}초마다 다시 합니다."
         self.store.add_notice(action_notice(a, "error", doing, text), once=True)
 

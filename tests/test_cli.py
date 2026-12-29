@@ -207,6 +207,17 @@ class LiveTest(CommandBase):
             self.assertRegex(out, r"1\.1\.1\.1 +결과 불명 .*다른 네트워크 ACL\(모름\)에 있어")
         self.assertEqual((self.log, self.states()), ([], ["active", "unknown"]))
 
+    def test_status_does_not_connect_for_what_it_does_not_read(self):
+        """다른 ACL에 막은 IP만 있으면 AWS를 준비하지 않는다. 설정이나 키가 없어도 계정은 볼 수 있어야 한다."""
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10, acl_id="acl-aaaaaaaa", region="ap-northeast-2")
+        self.put("unknown", "1.1.1.1", target_type="ip", rule_number=11, doing="block", acl_id=None)
+        self.put("unknown", "user1", doing="block")
+        self.modules["account"].on = {"user1": None}
+        del self.modules["ip"]
+        out = self.status("--policy", self.policy, "--check")
+        self.assertRegex(out, r"user1 +조치됨 .*방금 확인함")
+        self.assertRegex(out, r"8\.8\.8\.8 +조치됨 .*다른 네트워크 ACL")
+
     def test_status_reads_only_what_is_unsure(self):
         self.put("active", "user1")
         self.put("unknown", "user2", doing="block")

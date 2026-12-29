@@ -509,7 +509,8 @@ class Store:
 
     def event_of(self, action: dict) -> dict | None:
         """조치의 조건을 채운 경보 가운데 하나. 어느 룰인지 볼 때 쓴다."""
-        return self._row(f"SELECT {EVENT} FROM events WHERE alert_id = ?", (json.loads(action["alert_ids"])[0],))
+        ids = json.loads(action["alert_ids"])
+        return self._row(f"SELECT {EVENT} FROM events WHERE alert_id = ?", (ids[0],)) if ids else None
 
     def begin_request(self, a: dict, **fields: object) -> bool:
         """조치를 요청하기 직전에 적는다. 그 사이에 새 테스트 실행이 시작됐으면 적지 않고 False."""
