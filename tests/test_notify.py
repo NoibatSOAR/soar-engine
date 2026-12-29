@@ -221,6 +221,17 @@ class NotifyTest(NotifyBase):
         self.assertFalse(self.notifier.step())
         self.assertEqual(self.room.asked, [])
 
+    def test_told_again_if_nobody_saw_it(self):
+        """관찰 모드에서 닫은 알림은 아무도 못 봤다. 대응 모드에서 같은 일이 있으면 알린다."""
+        left = {"created_at": stamp(), "reason": "not_released", "body": "사람이 풀어야 합니다", "bundle": 0}
+        self.store.add_notice(left, once=True)
+        Notifier(self.store, None, WINDOW).step()
+        for _ in range(2):  # 보내기 전에도, 보낸 뒤에도 다시 적지 않는다
+            self.store.add_notice(left, once=True)
+            self.store.add_notice(left, once=True)
+            self.notifier.drain()
+        self.assertEqual(self.room.texts, ["사람이 풀어야 합니다"])
+
     def test_stopping(self):
         self.notice("가")
         self.assertFalse(self.notifier.step(lambda: True))

@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS notices (
 # 알림 보내기보다 먼저 만들어진 DB의 notices에 없는 칸
 NOTICE_ADDED = {"sent_as": "TEXT", "message_id": "INTEGER", "skipped": "TEXT"}
 NO_SENDER = "알림을 보내는 기능이 없던 때"
+OBSERVING = "관찰 모드"
 
 # 위의 칸을 쓰므로 칸을 더한 다음에 만든다
 NOTICE_INDEXES = (
@@ -502,7 +503,11 @@ class Store:
                 self._insert("notices", notice)
 
     def _told(self, notice: dict) -> bool:
-        return self._row("SELECT 1 FROM notices WHERE reason = :reason AND body = :body", notice) is not None
+        """이유와 글이 같은 알림을 이미 보냈거나 곧 보내는지. 보내지 않는 때에 닫은 것은 사람이 보지 못했으므로 치지 않는다."""
+        return self._row(
+            "SELECT 1 FROM notices WHERE reason = :reason AND body = :body AND coalesce(skipped, '') NOT IN (:no, :ob)",
+            {"reason": notice["reason"], "body": notice["body"], "no": NO_SENDER, "ob": OBSERVING},
+        ) is not None  # fmt: skip
 
     # ---- 알림 보내기
     def next_notices(self, before: str) -> list[dict]:

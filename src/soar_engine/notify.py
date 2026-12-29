@@ -10,7 +10,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from soar_engine.msgacct import MessengerAccounts
-from soar_engine.store import KST, Store, stamp
+from soar_engine.store import KST, OBSERVING, Store, stamp
 
 log = logging.getLogger("soar_engine.notify")
 
@@ -44,7 +44,7 @@ class Notifier:
 
     def send(self) -> bool:
         if not self.api:
-            self.store.close_notices(None, skipped="관찰 모드")
+            self.store.close_notices(None, skipped=OBSERVING)
             return False
         if time.monotonic() < self._wait_until:
             return False
