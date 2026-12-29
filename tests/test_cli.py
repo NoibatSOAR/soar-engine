@@ -160,6 +160,9 @@ class LiveTest(CommandBase):
         self.policy.write_text(text, encoding="utf-8")
 
     def put(self, state, target, minutes=1, **fields):
+        if fields.get("target_type") == "ip":  # 따로 주지 않으면 지금 설정의 네트워크 ACL에 막은 것이다
+            rules = cli.policy.load(self.policy)
+            fields = {"acl_id": rules.acl_id, "region": rules.region} | fields
         at = stamp(datetime.now(KST) - timedelta(minutes=minutes))
         with self.store.db:
             return self.store._insert("actions", {
@@ -193,6 +196,16 @@ class LiveTest(CommandBase):
         everything = self.status("--all")
         self.assertRegex(everything, r"A-3 +user2 +실패 +- +- +429")
         self.assertRegex(everything, r"A-4 +user3 +했을 것")
+
+    def test_status_says_what_is_in_another_acl(self):
+        """지금 ACL에서 찾아보고 "풀려 있음"이라고 하지 않는다."""
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10, acl_id="acl-aaaaaaaa", region="ap-northeast-2")
+        self.put("unknown", "1.1.1.1", target_type="ip", rule_number=11, doing="block", acl_id=None)
+        for more in ((), ("--check",)):
+            out = self.status("--policy", self.policy, *more)
+            self.assertRegex(out, r"8\.8\.8\.8 +조치됨 .*다른 네트워크 ACL\(acl-aaaaaaaa\)에 있어")
+            self.assertRegex(out, r"1\.1\.1\.1 +결과 불명 .*다른 네트워크 ACL\(모름\)에 있어")
+        self.assertEqual((self.log, self.states()), ([], ["active", "unknown"]))
 
     def test_status_reads_only_what_is_unsure(self):
         self.put("active", "user1")

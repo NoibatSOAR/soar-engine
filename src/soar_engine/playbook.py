@@ -36,6 +36,7 @@ from soar_engine.store import (
 log = logging.getLogger("soar_engine.playbook")
 
 RELEASE_WAIT = timedelta(seconds=60)  # 해제 명령이 보통 이 안에 끝난다. 넘으면 도중에 꺼진 것으로 본다
+OTHER_ACL = "지금 설정과 다른 네트워크 ACL에 막은 것이라 실제 상태를 확인하지 않음"
 AGAIN_S = 60.0  # 결과 불명인 조치를 다시 읽거나, 풀지 못한 IP를 다시 푸는 간격
 
 
@@ -234,6 +235,8 @@ def _already(action: dict, policy: Policy, at: datetime, now: datetime) -> tuple
         return "notify" if at > _time(action["releasing_at"]) else "record", f"{name} 푸는 중"
     if policy.mode == "observe":
         return "record", f"{name} 관찰 모드라 실제 상태는 확인하지 않음"
+    if not policy.covers(action):
+        return "notify", f"{name} {OTHER_ACL}. 지금 ACL에서는 막혀 있지 않을 수 있음"
     return "read", ""
 
 
@@ -263,6 +266,10 @@ class Playbook:
         self.run = store.start_run("첫 실행", only_first=True)
         self._not_before: dict[int, float] = {}  # 조치 번호마다 다시 볼 때(time.monotonic). 껐다 켜면 처음부터 센다
         self._broken: dict[int, float] = {}  # recover가 예외를 낸 조치를 다시 볼 때
+
+    def _module(self, a: dict) -> BlockModule | None:
+        """이 조치를 읽고 풀 수 있는 모듈. 관찰 모드이거나 지금 설정과 다른 네트워크 ACL에 있으면 None."""
+        return self.modules.get(a["target_type"]) if self.policy.covers(a) else None
 
     def step(self, stopping: Callable[[], bool] = lambda: False) -> Counter:
         """아직 판단하지 않은 경보를 저장한 순서대로 모두 판단한다. DB 오류는 그대로 올린다."""
@@ -327,6 +334,8 @@ class Playbook:
 
         action = self._new_action(event, v, "planned", now)
         action |= {"rule_number": found.free_number, "before_state": found.status}
+        if kind == "ip":
+            action |= {"acl_id": self.policy.acl_id, "region": self.policy.region}
         ref = f"A-{self._write(event, v, now, action)}"
         action = self.store.get_action(ref)
         if not self.store.begin_request(action):  # 새 실행보다 먼저 난 경보로는 조치하지 않는다
@@ -393,7 +402,7 @@ class Playbook:
         """도중에 꺼졌거나 DB 오류로 멈춘 조치를 정리한다. 요청을 다시 보내지 않는다."""
         for a in self.store.actions_in("planned", "requested", "releasing"):
             if a["state"] == "releasing":  # 해제 명령이 아직 하고 있을 수 있다
-                if a["target_type"] not in self.modules:
+                if not self._module(a):
                     continue
                 if not _overdue(a):
                     continue
@@ -423,16 +432,17 @@ class Playbook:
         결과 불명을 두면 새 경보가 올 때까지 확정되지 않고 상한의 자리를 차지한다.
         한 번에 하나만 한다. 몇 초가 걸릴 수 있어, 여럿을 이어서 하면 그동안 새 경보를 판단하지 못한다.
         """
-        now, waiting, due = time.monotonic(), {}, None
+        now, waiting, ready = time.monotonic(), {}, []
         for a in self.store.actions_in("active", "unknown") if self.modules else []:
-            if a["target_type"] not in self.modules or a["state"] == "active" and not self._expired(a):
+            if not self._module(a) or a["state"] == "active" and not self._expired(a):
                 continue
             first = now if a["state"] == "active" else now + AGAIN_S  # 결과 불명은 방금 끝까지 읽어 본 것이다
             waiting[a["action_id"]] = at = self._not_before.get(a["action_id"], first)
-            if at <= now and not due:
-                due = a
+            if at <= now:
+                ready.append((at, a["action_id"], a))
         self._not_before = waiting
-        if due:
+        if ready:
+            due = min(ready)[2]  # 가장 오래 기다린 것부터. 번호순이면 AWS가 느릴 때 뒤쪽은 차례가 오지 않는다
             try:
                 if due["state"] == "active":
                     self._release_expired(due)
@@ -462,8 +472,11 @@ class Playbook:
     def confirm(self, a: dict) -> str:
         """조치됨으로 적힌 조치가 실제로 걸려 있는지 읽는다. 풀려 있으면 기록을 닫고 알린다. 다시 걸지 않는다.
 
-        읽은 답을 돌려준다. 읽는 사이에 기록이 바뀌었으면 changed, 요청한 지 얼마 안 돼 믿기 어려우면 too_early.
+        읽은 답을 돌려준다. 읽는 사이에 기록이 바뀌었으면 changed, 요청한 지 얼마 안 돼 믿기 어려우면 too_early,
+        지금 설정과 다른 네트워크 ACL에 있어 읽지 않았으면 other_acl.
         """
+        if not self.policy.covers(a):
+            return "other_acl"
         found = call(self.modules[a["target_type"]].check, a["target_value"], a["rule_number"], broken="unreadable")
         if self.store.get_action(f"A-{a['action_id']}")["revision"] != a["revision"]:
             return "changed"
@@ -496,10 +509,10 @@ class Playbook:
 
         doing = a["doing"] if state == "unknown" else "release" if state == "releasing" else "block"
         want = "present" if doing == "block" else "absent"
-        if module := self.modules.get(a["target_type"]):
+        if module := self._module(a):
             found = verify(module, a["target_value"], a["rule_number"], want, attempts, self.policy.verify_interval_s)
         else:
-            found = Result("unreadable", error="관찰 모드라 확인하지 않음")
+            found = Result("unreadable", error="관찰 모드라 확인하지 않음" if self.policy.covers(a) else OTHER_ACL)
 
         if state == "releasing":
             # 풀었다는 답을 받았으면 release_accepted_at에 있다. 없으면 답을 모르는 것이다
@@ -577,7 +590,9 @@ class Playbook:
             open=found,
             closed_unseen=self.store.closed_unseen(kind, target, stamp(at)) if screen and at else None,
             would=would,
-            blocked_ips=self.store.count_ip(run_id if observe else None, stamp(now - self.policy.ip_release_after)),
+            blocked_ips=self.store.count_ip(
+                run_id if observe else None, stamp(now - self.policy.ip_release_after), (self.policy.acl_id, self.policy.region)
+            ),
             suspended=frozenset(self.store.suspended_since(stamp(now - self.policy.suspend_window), count_would=observe)),
         )
 

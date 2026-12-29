@@ -158,6 +158,8 @@ def _status(args: argparse.Namespace) -> None:
         print(f"판단하지 않은 경보 {left}건, 보내지 않은 알림 {unsent}건")
         # 끝난 조치는 방금 읽어서 끝난 것을 알게 된 것만 보여 준다
         rows = [a for a in store.actions_in(*STATES) if args.all or a["state"] in OPEN or a["action_id"] in notes]
+        if rules and rules.mode == "respond":  # 읽지 않는 조치됨에도 적는다. 엔진이 풀지 않는다
+            notes |= {a["action_id"]: _elsewhere(a) for a in rows if a["state"] in OPEN[1:] and not rules.covers(a)}
         for a in rows:  # 다른 조치를 읽는 동안 바뀌었으면 앞서 적은 말이 지금 상태와 맞지 않는다
             if read.get(a["action_id"], a["revision"]) != a["revision"]:
                 notes[a["action_id"]] = "읽는 사이에 바뀜"
@@ -175,6 +177,8 @@ def _status(args: argparse.Namespace) -> None:
 
 def _read_back(book: Playbook, a: dict) -> str:
     """실제 상태를 한 번 읽고, 표에 적을 말을 돌려준다."""
+    if not book.policy.covers(a):
+        return _elsewhere(a)
     if a["state"] == "active":
         found = book.confirm(a)
         says = {"present": "방금 확인함", "absent": "엔진 밖에서 풀려 있음", "changed": "읽는 사이에 바뀜", "too_early": WAIT}
@@ -190,6 +194,10 @@ def _read_back(book: Playbook, a: dict) -> str:
     if just_asked(a, now) or a["doing"] == "release" and just_asked(a, now, "releasing_at"):
         return WAIT
     return "확인하지 못함"
+
+
+def _elsewhere(a: dict) -> str:
+    return f"다른 네트워크 ACL({a['acl_id'] or '모름'})에 있어 엔진이 확인하거나 풀지 않음"
 
 
 def _line(a: dict, now: datetime, warn: timedelta, notes: dict) -> tuple:

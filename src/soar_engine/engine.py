@@ -88,16 +88,27 @@ def connect_left(store: Store, rules: policy.Policy | None, modules: dict[str, B
     """막아 둔 IP가 남아 있는데 IP를 막지 않는 설정으로 켰으면, 풀 수 있게 IP 모듈도 준비한다. 못 하면 사람에게 알린다."""
     # planned는 아직 요청하지 않아 막히지 않았다
     left = [a for a in store.actions_in(*OPEN) if a["target_type"] == "ip" and a["state"] != "planned"]
+    ready = bool(rules and rules.mode == "respond" and rules.acl_id and rules.region)
+    if ready and (away := [a for a in left if not rules.covers(a)]):
+        left = [a for a in left if rules.covers(a)]
+        names = ", ".join(
+            f"A-{a['action_id']} {a['target_value']} ({a['acl_id'] or 'ACL 모름'}, 규칙 {a['rule_number']}번)" for a in away
+        )
+        _tell_left(store, f"[알림] 지금 설정과 다른 네트워크 ACL에 막아 둔 IP {len(away)}개는 엔진이 풀지 않습니다."
+                   f" acl_id를 되돌려 켜거나 AWS에서 규칙을 지우세요: {names}")  # fmt: skip
     if not left or "ip" in modules:
         return
-    if rules and rules.mode == "respond" and rules.acl_id and rules.region:
+    if ready:
         try:
             modules |= connect(rules, {"ip"})
             return
         except policy.PolicyError as e:
             log.error("남은 IP 차단을 풀 준비를 하지 못함: %s", e)
     names = ", ".join(f"A-{a['action_id']} {a['target_value']}" for a in left)
-    body = f"[알림] 엔진이 막아 둔 IP {len(left)}개를 지금 설정으로는 엔진이 풀지 못합니다. 사람이 풀어야 합니다: {names}"
+    _tell_left(store, f"[알림] 엔진이 막아 둔 IP {len(left)}개를 지금 설정으로는 엔진이 풀지 못합니다. 사람이 풀어야 합니다: {names}")
+
+
+def _tell_left(store: Store, body: str) -> None:
     log.warning("%s", body)
     store.add_notice({"created_at": stamp(), "reason": "not_released", "body": body, "bundle": 0}, once=True)
 

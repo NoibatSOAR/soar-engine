@@ -13,7 +13,7 @@ from unittest import mock
 from soar_engine import engine, notify
 from soar_engine.msgacct import Posted
 from soar_engine.notify import BROKEN_MAX, IN_A_ROW, MAX_TEXT, ONCE_MAX, Notifier
-from soar_engine.store import KST, NO_SENDER, NOTICE_ADDED, OBSERVING, Store, stamp
+from soar_engine.store import ACTION_ADDED, KST, NO_SENDER, NOTICE_ADDED, OBSERVING, Store, stamp
 from tests.test_playbook import Base
 from tests.test_policy import EXAMPLE, RESPOND
 
@@ -551,6 +551,27 @@ class OldDbTest(unittest.TestCase):
 
         with ThreadPoolExecutor(8) as pool:
             self.assertEqual(set(pool.map(read, range(8))), {NO_SENDER})
+
+
+class OldActionsTest(OldDbTest):
+    """IP를 어느 네트워크 ACL에 막았는지 적기 전의 DB. 알림 칸도 없는 더 옛 DB까지 같이 본다."""
+
+    def setUp(self):
+        super().setUp()
+        con = sqlite3.connect(self.path)
+        for c in ACTION_ADDED:
+            con.execute(f"ALTER TABLE actions DROP COLUMN {c}")
+        con.execute("INSERT INTO runs (name, started_at) VALUES ('1차', ?)", (stamp(),))
+        con.execute(
+            "INSERT INTO actions (run_id, target_type, target_value, state, alert_ids, requested_by, planned_at)"
+            " VALUES (1, 'ip', '8.8.8.8', 'active', '[]', 'engine', ?)", (stamp(),)
+        )  # fmt: skip
+        con.commit()
+        con.close()
+
+    def test_old_block_is_kept_without_an_acl(self):
+        a = self.open().get_action("A-1")
+        self.assertEqual((a["state"], a["acl_id"], a["region"]), ("active", None, None))
 
 
 if __name__ == "__main__":

@@ -505,6 +505,80 @@ class BrokenTest(ActBase):
         self.assertNotIn(self.SECRET, "\n".join(logs.output) + "\n".join(self.store.db.iterdump()))
 
 
+class OtherAclTest(ActBase):
+    """막아 둔 IP가 있는데 정책의 네트워크 ACL이나 리전을 바꿔 켠 경우. 새 ACL에는 그 규칙이 없다."""
+
+    def setUp(self):
+        super().setUp()
+        self.policy = replace(self.policy, acl_id="acl-aaaaaaaa", region="ap-northeast-2")
+        self.restart()
+        self.judge("100150", IP, datetime.now(KST))
+        self.assertEqual((self.action()["acl_id"], self.action()["region"]), ("acl-aaaaaaaa", "ap-northeast-2"))
+        self.back = self.policy
+
+    def move(self, **where):
+        self.policy = replace(self.back, **where)
+        self.restart()
+        self.old, self.ip.on = dict(self.ip.on), {}  # 새 ACL에는 아무것도 없다
+        self.log.clear()
+
+    def set(self, **fields):
+        with self.store.db:
+            self.store.db.execute(f"UPDATE actions SET {', '.join(f'{k} = :{k}' for k in fields)}", fields)
+
+    def test_account_has_no_acl(self):
+        self.suspend()
+        self.assertEqual((self.action()["acl_id"], self.action()["region"]), (None, None))
+        self.assertTrue(self.policy.covers(self.action()))
+
+    def test_not_recorded_as_released(self):
+        old = stamp(datetime.now(KST) - timedelta(minutes=20))
+        for where in ({"acl_id": "acl-bbbbbbbb"}, {"region": "us-east-1"}):
+            for fields in ({"state": "active"}, {"state": "unknown", "doing": "block"}, {"state": "unknown", "doing": "release"},
+                           {"state": "releasing", "releasing_at": old, "release_from": "active"}):  # fmt: skip
+                with self.subTest(where=where, fields=fields):
+                    self.set(requested_at=old, confirmed_at=old, **fields)
+                    before = self.action()
+                    self.move(**where)
+                    for _ in range(5):
+                        self.book.step()
+                        self.pass_time(60)
+                    self.assertEqual(self.book.confirm(self.action()), "other_acl")
+                    self.assertEqual((self.action(), self.log), (before, []))
+                    self.ip.on = self.old
+
+    def test_request_cut_short_stays_unsure(self):
+        self.set(state="requested", confirmed_at=None)
+        self.move(acl_id="acl-bbbbbbbb")
+        with self.assertLogs("soar_engine.playbook", "WARNING"):
+            self.book.step()
+        self.assertEqual((self.action()["state"], self.log), ("unknown", []))
+        self.assertIn("다른 네트워크 ACL", self.last("notices")["body"])
+
+    def test_attack_again_is_told(self):
+        self.move(acl_id="acl-bbbbbbbb")
+        self.assertEqual(self.judge("100150", IP, datetime.now(KST) + timedelta(seconds=1)), ("notify", "already"))
+        self.assertIn("A-1 지금 설정과 다른 네트워크 ACL", self.last("notices")["body"])
+        self.assertEqual((self.log, self.action()["state"]), ([], "active"))
+
+    def test_does_not_use_up_the_limit(self):
+        self.policy = self.back = replace(self.back, ip_max_active=1)
+        self.restart()
+        self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
+        self.move(acl_id="acl-bbbbbbbb")
+        self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("act", "rule"))
+        self.assertEqual(self.judge("100150", "9.9.9.9", datetime.now(KST)), ("notify", "limit"))
+
+    def test_released_after_going_back(self):
+        self.move(acl_id="acl-bbbbbbbb")
+        self.set(confirmed_at=stamp(datetime.now(KST) - timedelta(minutes=20)))
+        self.book.step()
+        self.policy, self.ip.on = self.back, self.old
+        self.restart()
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.action()["release_path"], self.ip.on), ("released", "expired", {}))
+
+
 class ExpireTest(ActBase):
     """막아 둔 IP를 시간이 되면 엔진이 푼다. 계정은 풀지 않는다."""
 
@@ -577,6 +651,21 @@ class ExpireTest(ActBase):
         self.book.step()
         self.book.step()
         self.assertEqual(self.ip.on, {IP: 10})
+
+    def test_everyone_gets_a_turn_when_aws_is_slow(self):
+        """요청 하나가 5초씩 걸려 실패해도, 앞쪽만 되풀이하지 않고 뒤쪽까지 차례가 온다."""
+        self.blocked(*(f"8.8.8.{i}" for i in range(18)))
+        tried = []
+
+        def slow(target, number):
+            tried.append(number)
+            self.pass_time(5)
+            return Result("refused", error="ReadTimeoutError")
+
+        with mock.patch.object(self.ip, "release", slow):
+            for _ in range(36):
+                self.book.step()
+        self.assertEqual(tried, [*range(10, 28)] * 2)
 
     def test_failure_told_to_the_person_who_released(self):
         """엔진이 이미 알린 실패라도, 사람이 푼 것의 실패는 다시 알린다."""

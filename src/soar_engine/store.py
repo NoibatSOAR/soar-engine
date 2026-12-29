@@ -113,7 +113,9 @@ CREATE TABLE IF NOT EXISTS actions (
     released_by    TEXT,
     release_reason TEXT,
     release_accepted_at TEXT,                         -- 모듈이 풀었다고 답한 시각. NULL이면 다른 사람이 풀었을 수 있다
-    error          TEXT
+    error          TEXT,
+    acl_id         TEXT,                              -- IP를 막은 네트워크 ACL. 계정이거나 "했을 것"이면 NULL
+    region         TEXT                               -- 그 ACL이 있는 AWS 리전
 )
 """,
     f"""
@@ -169,6 +171,8 @@ CREATE TABLE IF NOT EXISTS notices (
 
 # 알림 보내기보다 먼저 만들어진 DB의 notices에 없는 칸
 NOTICE_ADDED = {"sent_as": "TEXT", "message_id": "INTEGER", "skipped": "TEXT"}
+# IP를 어느 네트워크 ACL에 막았는지 적기 전에 만들어진 DB의 actions에 없는 칸
+ACTION_ADDED = {"acl_id": "TEXT", "region": "TEXT"}
 NO_SENDER = "알림을 보내는 기능이 없던 때"
 OBSERVING = "관찰 모드"
 
@@ -224,19 +228,21 @@ class Store:
         with self.db:
             for sql in SCHEMA:
                 self.db.execute(sql)
-        self._add_notice_columns()
+        self._add_columns("actions", ACTION_ADDED)
+        # 알림을 보내지 않던 엔진이 쌓은 알림은 한꺼번에 나가지 않게 닫아 둔다
+        self._add_columns("notices", NOTICE_ADDED, f"UPDATE notices SET skipped = '{NO_SENDER}' WHERE {UNSENT}")
         with self.db:
             for sql in NOTICE_INDEXES:
                 self.db.execute(sql)
         self.quiet: str | None = None  # 지금 적는 알림을 보내지 않을 이유. 관찰 모드의 엔진이 정한다
         self._judged = 0  # 여기까지는 모두 판단했다. 다시 훑지 않으려고 둔다
 
-    def _add_notice_columns(self) -> None:
-        """앞선 엔진이 만든 notices에 없는 칸을 더한다. 그때 쌓인 알림은 한꺼번에 나가지 않게 닫아 둔다."""
+    def _add_columns(self, table: str, added: dict[str, str], then: str = "") -> None:
+        """앞선 엔진이 만든 표에 없는 칸을 더한다. then은 칸을 더했을 때만 이어서 하는 일이다."""
 
         def missing() -> list[str]:
-            have = {r[1] for r in self.db.execute("PRAGMA table_info(notices)")}
-            return [c for c in NOTICE_ADDED if c not in have]
+            have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            return [c for c in added if c not in have]
 
         if not missing():
             return
@@ -244,9 +250,9 @@ class Store:
             self.db.execute("BEGIN IMMEDIATE")
             columns = missing()  # 기다리는 사이에 noibatctl이 먼저 더했을 수 있다
             for c in columns:
-                self.db.execute(f"ALTER TABLE notices ADD COLUMN {c} {NOTICE_ADDED[c]}")
-            if columns:
-                self.db.execute(f"UPDATE notices SET skipped = ? WHERE {UNSENT}", (NO_SENDER,))
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {c} {added[c]}")
+            if columns and then:
+                self.db.execute(then)
 
     def close(self) -> None:
         self.db.close()
@@ -389,15 +395,17 @@ class Store:
             {"type": target_type, "target": target, "now": now},
         ).fetchone()[0]
 
-    def count_ip(self, run_id: int | None, since: str = "") -> int:
+    def count_ip(self, run_id: int | None, since: str = "", acl: tuple[str, str] = ("", "")) -> int:
         """지금 걸려 있는 IP 차단 수. 실행이 바뀌어도 이어서 센다.
 
+        acl은 (네트워크 ACL, 리전)이다. 주면 다른 ACL에 막은 것은 빼고, 어디에 막았는지 모르는 것은 센다.
         run_id를 주면 그 실행에서 since보다 뒤에 적은 "했을 것"도 센다. 그보다 먼저 적은 것은 지금쯤 풀렸을 것이다.
         """
         return self.db.execute(
             "SELECT count(DISTINCT target_value) FROM actions WHERE target_type = 'ip'"
-            f" AND (state IN ({_OPEN_SQL}) OR (state = 'would_act' AND run_id = ? AND planned_at > ?))",
-            (run_id, since),
+            f" AND (state IN ({_OPEN_SQL}) OR (state = 'would_act' AND run_id = ? AND planned_at > ?))"
+            " AND (? = '' OR acl_id IS NULL OR (acl_id = ? AND region = ?))",
+            (run_id, since, acl[0], *acl),
         ).fetchone()[0]
 
     def suspended_since(self, since: str, count_would: bool) -> set[str]:

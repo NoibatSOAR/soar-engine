@@ -62,6 +62,14 @@ class Policy:
         """IP를 막는 룰이 하나라도 있는지. 없으면 IP 차단 모듈이 필요 없다."""
         return "block" in (self.waf_action, self.admin_login_action)
 
+    def covers(self, action: dict) -> bool:
+        """이 조치가 지금 설정으로 읽고 풀 수 있는 곳에 있는지. IP는 네트워크 ACL과 리전이 같아야 한다.
+
+        다른 ACL에 막은 것을 지금 ACL에서 찾으면 "없음"이 나와, 막혀 있는 것을 풀린 것으로 적게 된다.
+        어느 ACL인지 적지 않던 때의 기록도 알 수 없으므로 False다.
+        """
+        return action["target_type"] != "ip" or (action["acl_id"], action["region"]) == (self.acl_id, self.region)
+
 
 def _int(low: int, high: int) -> Callable[[object], str | None]:
     # True도 int라서 따로 거른다
