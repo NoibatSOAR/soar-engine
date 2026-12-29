@@ -20,6 +20,7 @@ from soar_engine.blocker import BlockModule, Result, call, verify
 from soar_engine.msgacct import NAME
 from soar_engine.policy import NO_ACCOUNT_RULE, Policy
 from soar_engine.store import (
+    KST,
     NOT_RELEASED,
     OPEN,
     TOO_EARLY,
@@ -525,6 +526,11 @@ class Playbook:
             text += " 요청의 답을 받지 못해, 사람이 먼저 조치한 것일 수도 있습니다."
         if self.store.last_release(a["target_type"], a["target_value"]):
             text += " 해제 후 재발입니다."
+        if a["target_type"] == "ip":
+            ends = (found.seen_at or found.at) + self.policy.ip_release_after  # 알림이 늦게 나갈 수 있어 시각으로 적는다
+            text += f" {ends.astimezone(KST):%m/%d %H:%M}에 엔진이 풉니다."
+        else:
+            text += " 사람이 풀 때까지 이어집니다."
         return action_notice(a, "active", "block", text)
 
     def _facts(self, event: dict, now: datetime) -> Facts:

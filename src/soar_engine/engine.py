@@ -1,4 +1,4 @@
-"""엔진의 반복. 0.5초마다 inbox를 확인해 경보를 저장하고, 정책이 있으면 판단하고 조치한다.
+"""엔진의 반복. 0.5초마다 inbox를 확인해 경보를 저장하고, 정책이 있으면 판단하고 조치하고 알린다.
 
 종료 코드: 0 정상, 1 DB나 inbox를 열지 못함(기다리면 풀릴 수 있음), 2 설정이 틀림(다시 켜도 같음).
 """
@@ -16,8 +16,9 @@ from pathlib import Path
 from soar_engine import msgacct, policy
 from soar_engine.blocker import BlockModule
 from soar_engine.ingest import Ingestor
+from soar_engine.notify import Notifier
 from soar_engine.playbook import Playbook
-from soar_engine.store import OPEN, Store, is_ours, stamp
+from soar_engine.store import OBSERVING, OPEN, Store, is_ours, stamp
 
 log = logging.getLogger("soar_engine")
 INTERVAL_S = 0.5
@@ -39,19 +40,23 @@ class Stop:
             time.sleep(min(left, INTERVAL_S))
 
 
-def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop) -> None:
+def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop, notifier: Notifier | None = None) -> None:
     # 하나씩 따로 한다. inbox를 읽지 못해도 이미 저장한 경보는 오래되기 전에 판단해야 한다
-    parts = [ingestor.poll, playbook.step] if playbook else [ingestor.poll]
+    parts = [ingestor.poll, *([playbook.step] if playbook else [])]
+    if notifier:
+        parts.append(lambda stopping: notifier.step(stopping, judged=wait == INTERVAL_S))  # 앞의 둘이 실패했으면 RETRY_S다
     while not stop.requested:
         wait = INTERVAL_S
         for part in parts:
             try:
                 part(lambda: stop.requested)
             except (sqlite3.Error, OSError) as e:
-                # 저장하지 못한 파일은 inbox에, 판단하지 못한 경보는 DB에 그대로 있으므로 기다렸다가 다시 한다
+                # 저장하지 못한 파일은 inbox에, 판단하지 못한 경보와 보내지 못한 알림은 DB에 있으므로 기다렸다가 다시 한다
                 log.error("저장하지 못함. %.0f초 뒤 다시 함: %s: %s", RETRY_S, type(e).__name__, e)
                 wait = RETRY_S
         stop.wait(wait)
+    if notifier:
+        notifier.finish()
 
 
 def connect(rules: policy.Policy, kinds: set[str]) -> dict[str, BlockModule]:
@@ -77,7 +82,8 @@ def connect(rules: policy.Policy, kinds: set[str]) -> dict[str, BlockModule]:
 
 def connect_left(store: Store, rules: policy.Policy | None, modules: dict[str, BlockModule]) -> None:
     """막아 둔 IP가 남아 있는데 IP를 막지 않는 설정으로 켰으면, 풀 수 있게 IP 모듈도 준비한다. 못 하면 사람에게 알린다."""
-    left = [a for a in store.actions_in(*OPEN) if a["target_type"] == "ip"]
+    # planned는 아직 요청하지 않아 막히지 않았다
+    left = [a for a in store.actions_in(*OPEN) if a["target_type"] == "ip" and a["state"] != "planned"]
     if not left or "ip" in modules:
         return
     if rules and rules.mode == "respond" and rules.acl_id and rules.region:
@@ -125,9 +131,12 @@ def main(argv: list[str] | None = None) -> int:
             log.error("엔진의 DB가 아님: %s", args.db)
             return 2
         store = Store(args.db)
+        if rules and rules.mode == "observe":
+            store.quiet = OBSERVING
         ingestor = Ingestor(args.inbox, store)
         connect_left(store, rules, modules)
         playbook = Playbook(store, rules, modules) if rules else None
+        notifier = Notifier(store, modules.get("account"), rules.notice_window) if rules else None
         if playbook:
             store.note("engine_start", f"모드 {rules.mode}, 정책 {rules.version} ({rules.digest})")
     except (sqlite3.Error, OSError) as e:
@@ -140,12 +149,13 @@ def main(argv: list[str] | None = None) -> int:
             if playbook:
                 done = playbook.step()
                 log.info("판단 %d건: %s", done.total(), _summary(done))
+                log.info("알림 %d건 보냄", notifier.drain())
             return 0
         stop = Stop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, stop.request)
         log.info("시작: inbox %s, DB %s", args.inbox, args.db)
-        run(ingestor, playbook, stop)
+        run(ingestor, playbook, stop, notifier)
         log.info("종료")
         return 0
     except (sqlite3.Error, OSError) as e:

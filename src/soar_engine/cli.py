@@ -13,7 +13,7 @@ from pathlib import Path
 from soar_engine import policy
 from soar_engine.engine import connect
 from soar_engine.playbook import RELEASE_WAIT, Playbook
-from soar_engine.store import APPLY_WAIT, AT_SQL, COLUMNS, KST, OPEN, Store, is_ours, just_asked, stamp
+from soar_engine.store import APPLY_WAIT, AT_SQL, COLUMNS, KST, OBSERVING, OPEN, Store, is_ours, just_asked, stamp
 
 DB_ENV, POLICY_ENV = "SOAR_ENGINE_DB", "SOAR_ENGINE_POLICY"
 
@@ -54,6 +54,7 @@ def replay(source: Path, out: Path, rules: policy.Policy, since: datetime | None
         _claim(out)
         claimed = True
         store = Store(out)
+        store.quiet = OBSERVING  # 이 DB로 엔진을 켜도 다시 돌려 본 알림이 관제 방에 나가지 않게 한다
         with store.db:
             marks = ", ".join("?" * (len(COLUMNS) + 1))
             store.db.executemany(f"INSERT INTO events ({columns}) VALUES ({marks})", rows)

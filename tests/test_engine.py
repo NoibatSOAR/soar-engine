@@ -42,6 +42,7 @@ class LeftTest(unittest.TestCase):
     def test_nothing_left(self):
         self.put("released")
         self.put("would_act")
+        self.put("planned", "1.1.1.1")  # 요청하기 전에 꺼진 것. 막히지 않았다
         self.put(target="user1", kind="account")
         self.assertEqual(self.left(self.rules), ({}, []))
         self.load.assert_not_called()

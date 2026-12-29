@@ -108,7 +108,7 @@ class ActTest(ActBase):
         n = self.rows("notices")
         self.assertEqual(len(n), 1)
         self.assertEqual((n[0]["reason"], n[0]["bundle"], n[0]["action_id"]), ("active", 0, 1))
-        self.assertEqual(n[0]["body"], "[조치됨] user1 계정 정지를 확인했습니다. (A-1)")
+        self.assertEqual(n[0]["body"], "[조치됨] user1 계정 정지를 확인했습니다. 사람이 풀 때까지 이어집니다. (A-1)")
         self.sleep.assert_not_called()
 
     def test_ip_uses_the_free_number(self):
@@ -117,7 +117,8 @@ class ActTest(ActBase):
         a = self.action()
         self.assertEqual((a["state"], a["rule_number"], self.ip.on[IP]), ("active", 11, 11))
         self.assertIsNone(a["effect_at"])  # 공격이 멈췄는지는 관제 서버에서 볼 수 없다
-        self.assertIn("규칙 11번", self.last("notices")["body"])
+        ends = datetime.fromisoformat(a["confirmed_at"]) + timedelta(minutes=15)
+        self.assertIn(f"확인했습니다. {ends:%m/%d %H:%M}에 엔진이 풉니다. (A-1, 규칙 11번)", self.last("notices")["body"])
 
     def test_saved_before_request(self):
         """요청을 보내는 순간에는 무엇을 하려는지가 이미 저장돼 있어야 한다."""
