@@ -283,6 +283,13 @@ class ConnectTest(unittest.TestCase):
         with mock.patch("boto3.Session.get_credentials", return_value=None), self.assertRaisesRegex(ValueError, "자격증명"):
             nacl.connect(ACL, "ap-northeast-2")
 
+    def test_timeouts(self):
+        """AWS가 답하지 않을 때 기다리는 시간. 다른 시험은 응답 시간을 줄여 쓰므로 실제 값은 여기서만 본다."""
+        env = {"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test"}
+        with mock.patch.dict(os.environ, env):
+            config = nacl.connect(ACL, "ap-northeast-2")._ec2.meta.config
+        self.assertEqual((config.connect_timeout, config.read_timeout), (2, 5))
+
 
 class EngineTest(ActBase):
     """엔진이 실제 모듈로 막고 푸는 처음부터 끝까지."""

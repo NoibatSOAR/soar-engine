@@ -108,7 +108,7 @@ noibatctl replay --from <DB 사본> --out <새 DB> --policy policy.toml --since 
 - 규칙이 20개(AWS 기본 상한, 기본 거부 규칙 포함)가 되면 더 막지 않고 알립니다.
 - 이 주소를 허용하는 규칙이 더 작은 번호에 있으면 거부를 넣어도 막히지 않으므로, 막은 것으로 보지 않습니다.
 - 풀 때는 그 번호가 그 주소의 거부 규칙인지 먼저 읽어 봅니다. 다르면 지우지 않습니다.
-- 자격증명은 `boto3`가 찾는 자리(`~/.aws/credentials` 등)에 둡니다. 정책 파일에 적지 않습니다. 권한은 `ec2:DescribeNetworkAcls`, `ec2:CreateNetworkAclEntry`, `ec2:DeleteNetworkAclEntry` 셋이면 됩니다.
+- 자격증명은 `boto3`가 찾는 자리(`~/.aws/credentials` 등)에 둡니다. 정책 파일에 적지 않습니다. 켤 때 한 번만 읽으므로 키를 바꾸면 엔진을 다시 켭니다. 권한은 `ec2:DescribeNetworkAcls`, `ec2:CreateNetworkAclEntry`, `ec2:DeleteNetworkAclEntry` 셋이면 됩니다.
 
 ### 차단 모듈과 해제
 
