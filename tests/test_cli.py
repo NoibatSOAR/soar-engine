@@ -11,7 +11,7 @@ from unittest import mock
 
 from soar_engine import cli
 from soar_engine.blocker import Result
-from soar_engine.store import COLUMNS, KST, Store, stamp
+from soar_engine.store import COLUMNS, KST, OBSERVING, Store, stamp
 from tests.test_actions import Fake
 from tests.test_policy import RESPOND
 
@@ -70,6 +70,8 @@ class ReplayTest(CommandBase):
         self.assertEqual({a["state"] for a in acts}, {"would_act"})
         self.assertEqual(acts[1]["planned_at"], stamp(T0 + timedelta(seconds=60)))  # 지금이 아니라 경보가 난 때
         self.assertEqual(store.current_run()["name"], "1차")
+        # 이 DB로 엔진을 켜도 지난 일의 알림이 관제 방에 나가지 않는다
+        self.assertEqual({n["skipped"] for n in store._rows("SELECT skipped FROM notices")}, {OBSERVING})
 
     def test_same_answer_every_time(self):
         self.replay()
