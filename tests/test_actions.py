@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -1198,6 +1199,74 @@ class AlreadyTest(ActBase):
     def test_still_after(self):
         self.assertEqual(self.again(1), ("notify", "still_after"))
         self.assertEqual(self.log, ["check"])
+
+    def active_since(self, seconds):
+        """조치를 확인한 지 이만큼 지났다. 그 뒤부터 지금 사이에 난 경보를 만들 수 있다."""
+        at = stamp(self.t - timedelta(seconds=seconds))
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET confirmed_at = ?, effect_at = ?", (at, at))
+
+    def test_state_read_after_the_alert_is_not_read_again(self):
+        """경보가 몰려도 한 번만 읽는다. 경보마다 읽으면 메신저의 조회 한도를 다 써서 다른 계정의 정지가 늦어진다."""
+        self.active_since(10)
+        self.assertEqual([self.again(n) for n in (-5, -3, -4)], [("notify", "still_after")] * 3)
+        self.assertEqual(self.log, ["check"])
+        self.assertEqual([d["detail"] for d in self.rows("decisions")], ["A-1"] * 3)
+        self.assertEqual(self.again(1), ("notify", "still_after"))  # 읽은 뒤에 난 경보
+        self.assertEqual(self.log, ["check"] * 2)
+
+    def test_ip_is_not_read_again(self):
+        self.put_action("active", at=self.t - timedelta(seconds=10), rule_number=10)
+        self.ip.on[IP] = 10
+        got = [self.judge("100150", IP, self.t - timedelta(seconds=n), self.t) for n in (5, 4)]
+        self.assertEqual((got, self.log), ([("notify", "still_after")] * 2, ["check"]))
+        self.active_since(10)
+        self.again(-5)
+        self.assertEqual(self.log, ["check"] * 2)  # 다른 대상을 읽은 답은 쓰지 않는다
+
+    def test_released_after_the_last_read(self):
+        """앞서 읽은 뒤에 엔진 밖에서 풀렸다. 그 뒤에 난 경보는 다시 읽어서 알아낸다."""
+        self.active_since(10)
+        self.again(-5)
+        self.account.on.clear()
+        self.assertEqual(self.again(1), ("notify", "released_outside"))
+
+    def test_alert_while_reading(self):
+        """읽는 사이에 난 경보는 그 답이 경보보다 먼저인지 알 수 없으므로 다시 읽는다."""
+        self.active_since(10)
+        during, wait = [], threading.Event().wait  # time.sleep은 setUp에서 가짜로 바꿔 두었다
+
+        def slow():
+            wait(0.02)
+            during.append(datetime.now(KST))
+            wait(0.02)
+            return Result("present", cleared=True)
+
+        self.account.answers["check"] = [slow]
+        self.again(-5)
+        self.judge("102050", "user1", during[0])
+        self.assertEqual(self.log, ["check"] * 2)
+
+    def test_only_a_sure_answer_is_used_again(self):
+        for answer in (Result("unreadable"), Result("absent"), Result("present", cleared=False)):
+            with self.subTest(answer=answer.status):
+                self.setUp()
+                self.active_since(10)
+                with self.store.db:  # 요청한 지 얼마 안 돼 걸려 있지 않다는 답은 아직 믿지 않는다
+                    self.store.db.execute("UPDATE actions SET requested_at = ?", (stamp(self.t),))
+                self.account.answers["check"] = [answer]
+                self.again(-5)
+                self.assertEqual(self.again(-4), ("notify", "still_after"))
+                self.assertEqual(self.log, ["check"] * 2)
+
+    def test_changed_action_is_read_again(self):
+        """해제하려다 거절되어 다시 조치됨이 되었다. 그 전에 읽은 답은 쓰지 않는다."""
+        self.active_since(10)
+        self.again(-5)
+        a = self.store.begin_release("A-1", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("refused")), "active")
+        self.again(-4)
+        self.assertEqual(self.log, ["check"] * 2)
 
     def test_alert_before_the_effect_was_seen(self):
         """연결이 끊긴 것을 이 경보 때문에 읽어서 처음 봤으면, 그 전에 난 경보는 "조치한 뒤에도"가 아니다."""

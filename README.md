@@ -69,7 +69,7 @@ DB에 넣은 다음에 파일을 지웁니다. 도중에 꺼졌다 켜져도 경
 | `ip.waf.action`이나 `ip.admin_login.action`이 `"notify"`인 룰 | 알림 | `by_policy` |
 | 공인 IPv4 주소나 계정 이름이 아님 | 알림 | `bad_target` |
 | 예외 주소나 예외 계정 | 알림 | `exempt` |
-| 이미 조치한 대상 | 조치를 다시 하려고 기다리는 중이거나 조치를 확인하기 전의 경보면 기록. 지금 설정과 다른 네트워크 ACL에 막은 IP면 알림. 그 밖의 경보면 실제 상태를 읽어 아직 걸려 있으면 알림, 풀려 있으면 조치 기록을 닫고 알림 | `already`, `still_after`, `released_outside`, `state_unreadable` |
+| 이미 조치한 대상 | 조치를 다시 하려고 기다리는 중이거나 조치를 확인하기 전의 경보면 기록. 지금 설정과 다른 네트워크 ACL에 막은 IP면 알림. 그 밖의 경보면 실제 상태를 읽어 아직 걸려 있으면 알림, 풀려 있으면 조치 기록을 닫고 알림. 이 경보가 난 뒤에 걸려 있다고 읽은 적이 있으면 다시 읽지 않음 | `already`, `still_after`, `released_outside`, `state_unreadable` |
 | 조치 수의 상한에 닿음(동시에 막은 IP 5개, 최근 15분에 정지한 계정 3개) | 알림 | `limit` |
 | 여기까지 통과 | 관찰 모드에서는 "했을 것"을 `actions`에 기록, 대응 모드에서는 조치 | `repeat`, `rule` |
 
