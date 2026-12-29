@@ -328,8 +328,10 @@ class StartTest(NotifyBase):
 
         judge = [False, True, True]
         stop, left = engine.Stop(), iter(range(2))
-        with mock.patch.object(stop, "wait", lambda s: next(left, None) is None and stop.request()), self.assertLogs("soar_engine", "ERROR"):
-            engine.run(mock.Mock(poll=poll), mock.Mock(step=step), stop, Notifier(self.store, self.room, WINDOW))
+        notifier = Notifier(self.store, self.room, WINDOW)
+        turn = mock.patch.object(stop, "wait", lambda s: next(left, None) is None and stop.request())
+        with turn, self.assertLogs("soar_engine", "ERROR"):
+            engine.run(mock.Mock(poll=poll), mock.Mock(step=step), stop, notifier)
         self.assertEqual(self.room.texts, ["[엔진] 엔진이 켜졌습니다. 켜면서 본 경보 1건은 오래되어 기록만 했습니다."])
 
     def test_failing_messenger_does_not_stop_judging(self):
@@ -338,6 +340,18 @@ class StartTest(NotifyBase):
         with self.assertLogs("soar_engine.notify", "ERROR"):
             self.start()
         self.assertEqual(self.last("decisions")["outcome"], "would_act")
+
+    def test_main_does_not_leave_notices_to_send_in_observe_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, db = Path(tmp, "inbox"), Path(tmp, "e.db")
+            inbox.mkdir()
+            Path(inbox, "1.000000000001.json").write_bytes(b"x")
+            with self.assertLogs("soar_engine"):
+                self.assertEqual(engine.main(["--inbox", str(inbox), "--db", str(db), "--policy", str(EXAMPLE), "--once"]), 0)
+            store = Store(db)
+            self.addCleanup(store.close)
+            self.assertEqual([(n["reason"], n["skipped"]) for n in store._rows("SELECT * FROM notices")], [("bad_file", OBSERVING)])
+            store.close()
 
     def test_main_gives_the_messenger_to_the_notifier(self):
         """--once는 밀린 알림을 보내고 끝난다. 켜졌다는 알림은 서비스로 켤 때만 보낸다."""
