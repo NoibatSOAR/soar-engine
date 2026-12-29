@@ -1,10 +1,12 @@
 """메신저 API의 응답을 읽는 방법. 서버는 정해 둔 답을 주는 가짜이고, 암호화만 뺀 실제 연결로 주고받는다."""
 
+import contextlib
 import http.client
 import http.server
 import json
 import os
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -40,6 +42,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if slow:
             self.server.stop.wait(slow)
+        if drip := self.server.drip:
+            with contextlib.suppress(OSError):
+                for b in raw:
+                    if self.server.stop.wait(drip):
+                        return
+                    self.wfile.write(bytes([b]))
+            return
         self.wfile.write(raw)
 
     do_POST = do_GET
@@ -53,6 +62,7 @@ class MsgacctTest(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.seen, self.server.stop = [], threading.Event()
         self.server.answer, self.server.slow = (200, {}), 0
+        self.server.drip = 0
         threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -152,7 +162,7 @@ class MsgacctTest(unittest.TestCase):
         self.assertEqual(json.loads(body), {"alert_id": "n-1", "body": "알림"})
         for code in (400, 409, 413):
             self.assertTrue(post(code, {"error": "x"}).never)
-        for answer in ((401, {}), (404, {}), (429, {}), (500, b""), (503, {}), (200, {}), (200, {"message_id": True}),
+        for answer in ((401, {}), (404, {}), (429, {}), (500, b""), (503, {}), (200, {}), (200, {"message_id": True}), (200, {"message_id": 2**63}),
                        ("close", None), ("wait", None)):  # fmt: skip
             with self.subTest(answer=answer):
                 got = post(*answer)
@@ -178,6 +188,24 @@ class MsgacctTest(unittest.TestCase):
         self.server.slow = 0.05
         self.assertEqual(self.ask("block", 200, {"status": "disabled", "changed": True}).status, "accepted")
 
+    def test_refusal_counts_even_if_the_body_never_comes(self):
+        self.server.drip = 1
+        self.server.answer = (409, {"error": "alert_id_conflict"})
+        got = self.api.post("n-1", "알림")
+        self.assertTrue(got.never)
+        self.assertTrue(got.error.startswith("409 "))
+        self.server.answer = (503, {"error": "busy"})
+        self.assertFalse(self.api.post("n-1", "알림").never)
+
+    def test_slow_trickle_is_cut_off(self):
+        """제한 시간 안에 조금씩 계속 오는 답. 읽을 때마다 시간을 새로 세면 끝나지 않는다."""
+        self.server.drip = 0.05  # 제한 시간은 0.3초
+        self.server.answer = (200, {"message_id": 7, "x": "y" * 100})
+        start = time.monotonic()
+        self.assertIsNone(self.api.post("n-1", "알림").message_id)
+        self.assertEqual(self.ask("block", 200, {"status": "disabled", "changed": True, "x": "y" * 100}).status, "no_answer")
+        self.assertLess(time.monotonic() - start, 1.5)
+
     def test_name_is_checked_before_sending(self):
         for name in ("../alert", "a", "User1", "user1/status", "user1\r\nX: y", ""):
             with self.subTest(name=name):
@@ -186,6 +214,45 @@ class MsgacctTest(unittest.TestCase):
                 self.assertEqual(self.api.lookup(name).status, "no_account")
                 self.assertEqual(self.api.check(name).status, "unreadable")
         self.assertEqual(self.server.seen, [])
+
+
+class TrickleTest(unittest.TestCase):
+    """답의 머리와 TLS 연결도 조금씩 흘려 보낼 수 있다. 바이트를 직접 보내는 서버로 본다."""
+
+    def serve(self, first, more):
+        stop, server = threading.Event(), socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+        self.addCleanup(stop.set)
+
+        def run():
+            with contextlib.suppress(OSError):
+                conn, _ = server.accept()
+                with conn:
+                    conn.sendall(first)
+                    while not stop.wait(0.05):
+                        conn.sendall(more)
+
+        threading.Thread(target=run, daemon=True).start()
+        return server.getsockname()[1]
+
+    def took(self, port, tls):
+        api = MessengerAccounts.__new__(MessengerAccounts)
+        api._address, api._timeout, api._auth, api._tls = ("127.0.0.1", port), 0.3, {}, tls
+        start = time.monotonic()
+        self.assertIsNone(api.post("n-1", "알림").message_id)
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_headers(self):
+        port = self.serve(b"HTTP/1.1 200 OK\r\nX: ", b"y")
+
+        def plain(host, port, timeout, context):
+            return http.client.HTTPConnection(host, port, timeout=timeout)
+
+        with mock.patch.object(msgacct.http.client, "HTTPSConnection", plain):
+            self.took(port, None)
+
+    def test_tls_handshake(self):
+        self.took(self.serve(b"\x16\x03\x03\x40\x00\x02", b"\x00"), ssl.create_default_context())
 
 
 class ConnectTest(unittest.TestCase):

@@ -4,10 +4,13 @@
 모듈의 약속(blocker.BlockModule)과 같은 모양이고, 계정에는 규칙 번호가 없어 rule_number는 쓰지 않는다.
 """
 
+import contextlib
 import http.client
 import json
 import re
+import socket
 import ssl
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +45,9 @@ class _NotSent(Exception):
 
 
 class _NoAnswer(Exception):
-    """요청을 보냈지만 응답을 받지 못함."""
+    """요청을 보냈지만 응답을 끝까지 받지 못함. 응답 코드는 받았으면 status에 있다."""
+
+    status: int | None = None
 
 
 def _one_of(value: object, known: set[str]) -> bool:
@@ -89,10 +94,14 @@ class MessengerAccounts:
         """관제 방에 알림 하나를 올린다. 같은 alert_id와 글을 다시 보내면 메신저는 올리지 않고 앞의 번호를 준다."""
         try:
             status, body, error = self._send("POST", "/engine/alert", {"alert_id": alert_id, "body": text})
-        except (_NotSent, _NoAnswer) as e:
+        except _NotSent as e:
             return Posted(error=str(e))
-        if status == 200 and type(body.get("message_id")) is int:
-            return Posted(message_id=body["message_id"])
+        except _NoAnswer as e:  # 거절한다는 코드를 받았으면 본문이 오지 않아도 거절이다
+            return Posted(error=f"{e.status or ''} {e}".strip(), never=e.status in NEVER)
+        if status == 200:
+            number = body.get("message_id")
+            known = type(number) is int and 0 < number < 2**63  # DB에 넣을 수 있는 수
+            return Posted(message_id=number) if known else Posted(error="모르는 응답")
         return Posted(error=error, never=status in NEVER)
 
     def _read(self, name: str) -> dict | Result:
@@ -128,11 +137,31 @@ class MessengerAccounts:
         return Result("refused" if refused else "no_answer", error=error)
 
     def _send(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict, str]:
-        """요청 하나. (응답 코드, 본문, 오류 이름)을 돌려준다."""
+        """요청 하나. (응답 코드, 본문, 오류 이름)을 돌려준다.
+
+        제한 시간이 지나면 연결을 끊는다. 소켓의 제한 시간은 읽을 때마다 새로 세므로, 답을 조금씩 흘려 보내는 서버를
+        만나면 끝나지 않는다. 엔진은 한 번에 하나씩 하기 때문에 그동안 다른 조치도 멈춘다.
+        """
         until = time.monotonic() + self._timeout
         data = None if body is None else json.dumps(body)
         headers = self._auth | ({"Content-Type": "application/json"} if data else {})
         conn = http.client.HTTPSConnection(*self._address, timeout=self._timeout, context=self._tls)
+        open_socket, line, response = conn._create_connection, [], None
+
+        def keep(*args: object, **more: object) -> socket.socket:
+            made = open_socket(*args, **more)
+            line.append(made.dup())  # TLS로 감싸면 처음 소켓은 쓸 수 없게 된다. 암호를 맞추는 동안에도 끊으려고 하나 더 둔다
+            return made
+
+        def cut() -> None:
+            for s in line:
+                with contextlib.suppress(OSError):  # 이미 끊겼다
+                    s.shutdown(socket.SHUT_RDWR)
+
+        conn._create_connection = keep
+        timer = threading.Timer(self._timeout, cut)
+        timer.daemon = True
+        timer.start()
         try:
             try:
                 conn.connect()
@@ -145,10 +174,19 @@ class MessengerAccounts:
                 response = conn.getresponse()
                 sock.settimeout(max(0.1, until - time.monotonic()))
                 status, raw = response.status, response.read(MAX_BODY)
+                if response.length and time.monotonic() >= until:
+                    raise TimeoutError
             except (OSError, http.client.HTTPException) as e:
-                raise _NoAnswer(f"응답 없음: {type(e).__name__}") from e
+                lost = _NoAnswer(f"응답 없음: {type(e).__name__}")
+                lost.status = response and response.status
+                raise lost from e
         finally:
+            timer.cancel()
+            if response:
+                response.close()
             conn.close()
+            for s in line:
+                s.close()
         try:
             answer = json.loads(raw)
         except (ValueError, RecursionError):

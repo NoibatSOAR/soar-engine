@@ -8,6 +8,7 @@ DB의 시각은 모두 한국 시간이고 길이가 같아 글자로 견주어�
 import json
 import re
 import sqlite3
+import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -173,7 +174,8 @@ OBSERVING = "관찰 모드"
 
 # 위의 칸을 쓰므로 칸을 더한 다음에 만든다
 NOTICE_INDEXES = (
-    f"CREATE INDEX IF NOT EXISTS unsent_notices ON notices (notice_id) WHERE {UNSENT}",
+    f"CREATE INDEX IF NOT EXISTS unsent_notices ON notices ({BUNDLE}, notice_id) WHERE {UNSENT}",
+    "CREATE INDEX IF NOT EXISTS sent_notices ON notices (sent_as) WHERE sent_as IS NOT NULL",
     f"CREATE INDEX IF NOT EXISTS notice_bundles ON notices ({BUNDLE}, sent_at)",
 )
 
@@ -225,6 +227,7 @@ class Store:
         with self.db:
             for sql in NOTICE_INDEXES:
                 self.db.execute(sql)
+        self.quiet: str | None = None  # 지금 적는 알림을 보내지 않을 이유. 관찰 모드의 엔진이 정한다
         self._judged = 0  # 여기까지는 모두 판단했다. 다시 훑지 않으려고 둔다
 
     def _add_notice_columns(self) -> None:
@@ -460,7 +463,7 @@ class Store:
             if same and self.get_action(f"A-{same['action_id']}")["revision"] != same["revision"]:
                 raise StateChanged(same["action_id"])
             if notice:
-                self._insert("notices", notice | {"action_id": action_id})
+                self._insert_notice(notice | {"action_id": action_id})
         return action_id
 
     def begin_request(self, a: dict) -> bool:
@@ -481,7 +484,7 @@ class Store:
         with self.db:
             moved = self._move(a, to, stamp(), detail, **fields)
             if moved and notice and not (a["release_path"] == "expired" and self._told(notice)):
-                self._insert("notices", notice)
+                self._insert_notice(notice)
         return moved
 
     def set_time(self, a: dict, column: str, at: datetime) -> dict:
@@ -500,49 +503,56 @@ class Store:
         """알림 하나를 적는다. once면 이유와 글이 같은 것이 이미 있을 때는 적지 않는다."""
         with self.db:
             if not (once and self._told(notice)):
-                self._insert("notices", notice)
+                self._insert_notice(notice)
+
+    def _insert_notice(self, notice: dict) -> None:
+        """보낼지는 적을 때 정한다. 나중에 모드가 바뀌어도 관찰 모드의 것은 나가지 않고, 대응 모드의 것은 남아서 나간다."""
+        self._insert("notices", notice | {"skipped": self.quiet})
 
     def _told(self, notice: dict) -> bool:
-        """이유와 글이 같은 알림을 이미 보냈거나 곧 보내는지. 보내지 않는 때에 닫은 것은 사람이 보지 못했으므로 치지 않는다."""
+        """이유와 글이 같은 알림이 이미 있는지. 보내는 중이면, 보내지 않는 때에 적은 것은 사람이 보지 못했으므로 치지 않는다."""
         return self._row(
-            "SELECT 1 FROM notices WHERE reason = :reason AND body = :body AND coalesce(skipped, '') NOT IN (:no, :ob)",
-            {"reason": notice["reason"], "body": notice["body"], "no": NO_SENDER, "ob": OBSERVING},
+            "SELECT 1 FROM notices WHERE reason = :reason AND body = :body"
+            " AND (:quiet IS NOT NULL OR coalesce(skipped, '') NOT IN (:no, :ob))",
+            {"reason": notice["reason"], "body": notice["body"], "quiet": self.quiet, "no": NO_SENDER, "ob": OBSERVING},
         ) is not None  # fmt: skip
 
     # ---- 알림 보내기
-    def next_notices(self, before: str) -> list[dict]:
+    def next_notices(self, before: str, now: str, bundled_first: bool = False) -> list[dict]:
         """다음에 한 번에 보낼 알림들. 보낼 것이 없으면 빈 목록.
 
         보내다가 끝나지 않은 것이 있으면 그것을 그대로 다시 준다. 같은 이름과 글로 보내야 메신저가 한 번만 올린다.
-        없으면 새로 고른다. 묶는 알림은 앞의 것을 before보다 늦게 보냈으면 아직 주지 않는다. 묶지 않는 것이 먼저다.
+        없으면 새로 고른다. 묶는 알림은 앞의 것을 before보다 늦게 보냈으면 아직 주지 않는다. now보다 뒤에 보냈다고 적힌
+        것은 서버의 시계가 뒤로 간 것이라 보지 않는다. bundled_first가 아니면 묶지 않는 것이 먼저다.
         """
+        if not self._row(f"SELECT 1 FROM notices WHERE {UNSENT} LIMIT 1"):
+            return []  # 보낼 것이 없을 때는 noibatctl이 기다리지 않게 잠그지 않는다
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             going = self._row(f"SELECT sent_as FROM notices WHERE {UNSENT} AND sent_as IS NOT NULL LIMIT 1")
             if not going:
                 pick = self._row(
-                    f"SELECT {BUNDLE} AS name, max(notice_id) AS last FROM notices WHERE {UNSENT} GROUP BY name"
-                    f" HAVING coalesce((SELECT max(s.sent_at) FROM notices s WHERE {BUNDLE} = name), '') <= ?"
-                    " ORDER BY min(bundle), min(notice_id) LIMIT 1",
-                    (before,),
+                    f"SELECT {BUNDLE} AS name FROM notices WHERE {UNSENT} GROUP BY name"
+                    f" HAVING coalesce((SELECT max(s.sent_at) FROM notices s WHERE {BUNDLE} = name AND s.sent_at <= ?), '') <= ?"
+                    f" ORDER BY min(bundle) {'DESC' if bundled_first else ''}, min(notice_id) LIMIT 1",
+                    (now, before),
                 )
                 if not pick:
                     return []
-                created = self._row("SELECT created_at FROM notices WHERE notice_id = ?", (pick["last"],))["created_at"]
-                # DB를 새로 만들면 번호가 1부터 다시 시작한다. 메신저가 앞의 알림과 섞지 않게 시각을 함께 쓴다
-                going = {"sent_as": f"n-{re.sub('[^0-9]', '', created[:23])}-{pick['last']}"}
+                # DB를 새로 만들면 번호가 1부터 다시 시작한다. 메신저가 앞의 알림과 섞지 않게 겹치지 않는 이름을 쓴다
+                going = {"sent_as": f"n-{uuid.uuid4().hex}"}
                 self.db.execute(
                     f"UPDATE notices SET sent_as = ? WHERE {UNSENT} AND {BUNDLE} = ?", (going["sent_as"], pick["name"])
                 )
         return self._rows("SELECT * FROM notices WHERE sent_as = ? ORDER BY notice_id", (going["sent_as"],))
 
-    def close_notices(self, sent_as: str | None, message_id: int | None = None, skipped: str | None = None) -> int:
-        """보낸 알림을 끝낸다. skipped를 주면 보내지 않기로 한 것이다. sent_as가 None이면 밀린 알림 모두."""
+    def close_notices(self, sent_as: str, message_id: int | None = None, skipped: str | None = None) -> None:
+        """보낸 알림을 끝낸다. skipped를 주면 보내지 않기로 한 것이다."""
         with self.db:
-            return self.db.execute(
-                f"UPDATE notices SET sent_at = ?, message_id = ?, skipped = ? WHERE {UNSENT} AND (sent_as = ? OR ? IS NULL)",
-                (None if skipped else stamp(), message_id, skipped, sent_as, sent_as),
-            ).rowcount
+            self.db.execute(
+                "UPDATE notices SET sent_at = ?, message_id = ?, skipped = ? WHERE sent_as = ?",
+                (None if skipped else stamp(), message_id, skipped, sent_as),
+            )
 
     def last_decision(self) -> int:
         """마지막으로 저장한 판단의 순서."""

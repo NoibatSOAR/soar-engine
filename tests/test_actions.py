@@ -117,7 +117,8 @@ class ActTest(ActBase):
         a = self.action()
         self.assertEqual((a["state"], a["rule_number"], self.ip.on[IP]), ("active", 11, 11))
         self.assertIsNone(a["effect_at"])  # 공격이 멈췄는지는 관제 서버에서 볼 수 없다
-        self.assertIn("확인했습니다. 15분 뒤 엔진이 풉니다. (A-1, 규칙 11번)", self.last("notices")["body"])
+        ends = datetime.fromisoformat(a["confirmed_at"]) + timedelta(minutes=15)
+        self.assertIn(f"확인했습니다. {ends:%m/%d %H:%M}에 엔진이 풉니다. (A-1, 규칙 11번)", self.last("notices")["body"])
 
     def test_saved_before_request(self):
         """요청을 보내는 순간에는 무엇을 하려는지가 이미 저장돼 있어야 한다."""

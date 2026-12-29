@@ -1,7 +1,7 @@
 """쌓인 알림(notices)을 메신저의 관제 방으로 보낸다.
 
 한 번 불릴 때 메시지 하나만 보낸다. 엔진이 0.5초마다 부르므로 메신저의 한도(10초에 20건)를 넘지 않고, 메신저가
-답하지 않아도 판단과 조치가 제한 시간보다 오래 밀리지 않는다. 보내지 못한 알림은 DB에 남아 있다가 다시 나간다.
+답하지 않아도 판단과 조치가 제한 시간보다 오래 밀리지 않는다(msgacct가 제한 시간에 연결을 끊는다). 보내지 못한 알림은 DB에 남아 있다가 다시 나간다.
 """
 
 import logging
@@ -10,27 +10,33 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from soar_engine.msgacct import MessengerAccounts
-from soar_engine.store import KST, OBSERVING, Store, stamp
+from soar_engine.store import KST, Store, stamp
 
 log = logging.getLogger("soar_engine.notify")
 
 RETRY_S = 10.0  # 보내지 못했을 때 쉬는 시간. 메신저가 횟수를 세는 창과 같다
 MAX_TEXT = 1000  # 메신저가 받는 글자 수
 TARGETS = 10  # 상한을 넘은 대상을 묶어 보낼 때 글에 적는 이름의 수
+IN_A_ROW = 9  # 조치 결과를 이만큼 이어서 보냈으면 묶는 알림도 하나 보낸다. 조치 결과가 끊이지 않아도 밀려나지 않게 한다
 ONCE_MAX = 20  # --once에서 한꺼번에 보내는 수. 메신저의 한도와 같다
 
 
 class Notifier:
     def __init__(self, store: Store, api: MessengerAccounts | None, window: timedelta):
-        """api가 없으면 관찰 모드다. 보내지 않고, 나중에 대응 모드로 켰을 때 한꺼번에 나가지 않게 닫아 둔다."""
+        """api가 없으면 관찰 모드다. 아무것도 보내지 않는다."""
         self.store, self.api, self.window = store, api, window
         self._before: int | None = store.last_decision()  # 켜지기 전의 마지막 판단. 켜졌다는 알림을 적고 나면 None
         self._wait_until = 0.0
         self._failing = False
+        self._in_a_row = 0
 
-    def step(self, stopping: Callable[[], bool] = lambda: False) -> bool:
-        """메시지 하나를 보낸다. 보냈으면 True. 첫 번째에는 켜졌다는 알림도 적는다. DB 오류는 그대로 올린다."""
-        if self._before is not None:  # 첫 판단이 끝난 뒤에 불리므로 꺼져 있던 동안의 경보 수를 안다
+    def step(self, stopping: Callable[[], bool] = lambda: False, judged: bool = True) -> bool:
+        """메시지 하나를 보낸다. 보냈으면 True. DB 오류는 그대로 올린다.
+
+        judged는 이번 바퀴의 수집과 판단이 오류 없이 끝났는지다. 처음으로 그렇게 됐을 때 켜졌다는 알림을 적는다.
+        그 전에 적으면 켜면서 본 오래된 경보의 수가 빠진다.
+        """
+        if self._before is not None and judged:
             self.store.add_notice(_started_notice(self.store.count_stale(self._before)))
             self._before = None
         return False if stopping() else self.send()
@@ -43,18 +49,17 @@ class Notifier:
         return sent
 
     def send(self) -> bool:
-        if not self.api:
-            self.store.close_notices(None, skipped=OBSERVING)
+        if not self.api or time.monotonic() < self._wait_until:
             return False
-        if time.monotonic() < self._wait_until:
-            return False
-        rows = self.store.next_notices(stamp(datetime.now(KST) - self.window))
+        now = datetime.now(KST)
+        rows = self.store.next_notices(stamp(now - self.window), stamp(now), self._in_a_row >= IN_A_ROW)
         if not rows:
             return False
         name = rows[0]["sent_as"]
         answer = self.api.post(name, text_of(rows))
         if answer.message_id is not None:
             self.store.close_notices(name, answer.message_id)
+            self._in_a_row = 0 if rows[0]["bundle"] else self._in_a_row + 1
             if self._failing:
                 log.info("알림을 다시 보낼 수 있음")
             self._failing = False
@@ -79,9 +84,9 @@ def text_of(rows: list[dict]) -> str:
     if len(rows) > 1:
         more = f"\n이유가 같은 알림 {len(rows)}건을 묶음({first}~{last}). 위는 마지막 것"
         targets = list(dict.fromkeys(r["target_value"] for r in reversed(rows) if r["target_value"]))
-        if rows[0]["reason"] == "limit" and len(targets) > 1:  # 조치하지 않은 대상이라 사람이 봐야 한다
+        if rows[0]["reason"] == "limit" and len(targets) > 1:  # 사람이 봐야 한다. 늦게 나가면 그 사이에 조치된 것도 있다
             names = ", ".join(targets[:TARGETS]) + (" 등" if len(targets) > TARGETS else "")
-            more += f"\n조치하지 않은 대상 {len(targets)}개: {names}"
+            more += f"\n그때 조치하지 않은 대상 {len(targets)}개: {names}. 지금 상태는 noibatctl status로 확인하세요."
     body = rows[-1]["body"]
     room = MAX_TEXT - len(more)
     return (body if len(body) <= room else body[: room - 1] + "…") + more
@@ -96,5 +101,5 @@ def _started_notice(stale: int) -> dict:
     """켜졌다는 알림. 꺼졌다 켜지기를 되풀이해도 5분에 한 번만 나가게 묶는다. 놓친 경보가 있는 것과는 따로 묶는다."""
     text = "[엔진] 엔진이 켜졌습니다."
     if stale:
-        text += f" 꺼져 있던 동안의 경보 {stale}건은 기록만 했습니다."
+        text += f" 켜면서 본 경보 {stale}건은 오래되어 기록만 했습니다."
     return {"created_at": stamp(), "reason": "engine_start_missed" if stale else "engine_start", "body": text, "bundle": 1}

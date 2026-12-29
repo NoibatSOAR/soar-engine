@@ -11,8 +11,8 @@ from unittest import mock
 
 from soar_engine import engine
 from soar_engine.msgacct import Posted
-from soar_engine.notify import MAX_TEXT, ONCE_MAX, Notifier
-from soar_engine.store import KST, NO_SENDER, NOTICE_ADDED, Store, stamp
+from soar_engine.notify import IN_A_ROW, MAX_TEXT, ONCE_MAX, Notifier
+from soar_engine.store import KST, NO_SENDER, NOTICE_ADDED, OBSERVING, Store, stamp
 from tests.test_playbook import Base
 from tests.test_policy import EXAMPLE, RESPOND
 
@@ -84,8 +84,7 @@ class NotifyTest(NotifyBase):
     def test_name_is_accepted_by_the_messenger(self):
         self.notice("가")
         self.notifier.step()
-        self.assertRegex(self.room.asked[0][0], r"\An-[0-9]{17}-1\Z")
-        self.assertTrue(re.fullmatch(r"[a-z0-9-]{1,64}", self.room.asked[0][0]))
+        self.assertRegex(self.room.asked[0][0], r"\A[a-z0-9-]{1,64}\Z")
 
     def test_first_at_once_then_every_five_minutes_with_count(self):
         self.notice("하나")
@@ -125,8 +124,8 @@ class NotifyTest(NotifyBase):
         self.notice("상한 299", reason="limit", target="user299")
         self.assertEqual(self.notifier.drain(), 1)
         self.assertIn("알림 301건을 묶음", self.room.texts[0])
-        self.assertIn("조치하지 않은 대상 300개: user299, user298,", self.room.texts[0])
-        self.assertTrue(self.room.texts[0].endswith("user290 등"))
+        self.assertIn("그때 조치하지 않은 대상 300개: user299, user298,", self.room.texts[0])
+        self.assertIn("user290 등. 지금 상태는", self.room.texts[0])
         self.assertLess(len(self.room.texts[0]), MAX_TEXT)
 
     def test_limit_of_ip_and_account_are_apart(self):
@@ -193,12 +192,14 @@ class NotifyTest(NotifyBase):
         self.assertEqual((bad["skipped"], bad["sent_at"], self.store.backlog()[1]), ("400 bad_request", None, 0))
 
     def test_new_db_does_not_reuse_names(self):
-        self.notice("가", at=datetime.now(KST) - timedelta(days=1))
+        """같은 순간에 같은 번호로 적어도 이름이 다르다."""
+        at = datetime.now(KST)
+        self.notice("가", at=at)
         self.notifier.step()
         with self.store.db:
             self.store.db.execute("DELETE FROM notices")
             self.store.db.execute("DELETE FROM sqlite_sequence WHERE name = 'notices'")
-        self.notice("나")
+        self.notice("나", at=at)
         self.notifier.step()
         self.assertEqual(self.room.texts, ["가", "나"])
 
@@ -214,18 +215,61 @@ class NotifyTest(NotifyBase):
         self.assertEqual(len(self.room.texts[1]), MAX_TEXT)
         self.assertIn("2건", self.room.texts[1])
 
-    def test_observe_mode_sends_nothing_even_later(self):
-        self.notice("가")
+    def test_mode_is_decided_when_written(self):
+        """관찰 모드에서 적은 것은 바로 꺼져도 나중에 나가지 않고, 대응 모드에서 적은 것은 관찰 모드를 거쳐도 남아서 나간다."""
+        self.notice("실제 정지", bundle=0)
+        self.store.quiet = OBSERVING
+        self.notice("관찰 중", bundle=0)
         Notifier(self.store, None, WINDOW).step()
-        self.assertEqual({n["skipped"] for n in self.rows("notices")}, {"관찰 모드"})
-        self.assertFalse(self.notifier.step())
-        self.assertEqual(self.room.asked, [])
+        self.store.quiet = None
+        self.assertEqual(self.notifier.drain(), 1)
+        self.assertEqual(self.room.texts, ["실제 정지"])
+
+    def test_same_file_is_written_once_in_observe_mode(self):
+        self.store.quiet = OBSERVING
+        for _ in range(3):  # error로 옮기지 못한 파일은 0.5초마다 다시 본다
+            self.store.add_notice({"created_at": stamp(), "reason": "bad_file", "body": "x.json", "bundle": 1}, once=True)
+        self.assertEqual(len(self.rows("notices")), 1)
+
+    def test_clock_that_went_back_does_not_hold_notices(self):
+        self.notice("가")
+        self.notifier.step()
+        with self.store.db:
+            self.store.db.execute("UPDATE notices SET sent_at = ?", (stamp(datetime.now(KST) + timedelta(days=1)),))
+        self.notice("나")
+        self.assertTrue(self.notifier.step())
+
+    def test_action_results_do_not_starve_the_rest(self):
+        self.notice("상한", reason="limit")
+        for i in range(IN_A_ROW + 5):
+            self.notice(f"실패 {i}", bundle=0)
+            self.notifier.step()
+        self.assertEqual(self.room.texts.index("상한"), IN_A_ROW)
+        self.assertEqual(self.room.texts[IN_A_ROW + 1], f"실패 {IN_A_ROW}")
+
+    def test_reads_only_what_is_waiting(self):
+        """보낸 알림이 쌓여도 느려지지 않게 색인으로 찾는다. 보낼 것이 없으면 잠그지 않는다."""
+        asked = []
+        self.notice("가")
+        self.store.db.set_trace_callback(asked.append)
+        self.notifier.step()
+        self.store.db.set_trace_callback(None)
+        for sql in asked:
+            if sql.startswith(("SELECT", "UPDATE")):
+                for step in self.store.db.execute("EXPLAIN QUERY PLAN " + sql).fetchall():
+                    whole = step[3].startswith("SCAN notices") and "unsent_notices" not in step[3]
+                    self.assertFalse(whole, (step[3], sql))
+        asked.clear()
+        self.store.db.set_trace_callback(asked.append)
+        self.notifier.step()
+        self.assertFalse([sql for sql in asked if sql.startswith("BEGIN")])
 
     def test_told_again_if_nobody_saw_it(self):
-        """관찰 모드에서 닫은 알림은 아무도 못 봤다. 대응 모드에서 같은 일이 있으면 알린다."""
+        """관찰 모드에서 적은 알림은 아무도 못 봤다. 대응 모드에서 같은 일이 있으면 알린다."""
         left = {"created_at": stamp(), "reason": "not_released", "body": "사람이 풀어야 합니다", "bundle": 0}
+        self.store.quiet = OBSERVING
         self.store.add_notice(left, once=True)
-        Notifier(self.store, None, WINDOW).step()
+        self.store.quiet = None
         for _ in range(2):  # 보내기 전에도, 보낸 뒤에도 다시 적지 않는다
             self.store.add_notice(left, once=True)
             self.store.add_notice(left, once=True)
@@ -251,7 +295,7 @@ class StartTest(NotifyBase):
         self.add("102002", "user2", now - timedelta(minutes=7))
         self.add("102002", "user3", now)
         self.start()
-        self.assertEqual(self.room.texts, ["[엔진] 엔진이 켜졌습니다. 꺼져 있던 동안의 경보 2건은 기록만 했습니다."])
+        self.assertEqual(self.room.texts, ["[엔진] 엔진이 켜졌습니다. 켜면서 본 경보 2건은 오래되어 기록만 했습니다."])
         self.start(turns=3)  # 다시 켜면 앞에서 센 것은 세지 않는다. 몇 바퀴를 돌아도 한 번만 적는다
         self.assertEqual(self.room.texts[1:], ["[엔진] 엔진이 켜졌습니다."])
         self.assertEqual(len(self.rows("notices")), 2)
@@ -268,7 +312,25 @@ class StartTest(NotifyBase):
         self.start()
         self.add("102002", "user1", datetime.now(KST) - timedelta(minutes=6))
         self.start()
-        self.assertIn("1건은 기록만", self.room.texts[1])
+        self.assertIn("1건은 오래되어 기록만", self.room.texts[1])
+
+    def test_count_waits_for_the_first_good_turn(self):
+        """첫 바퀴에서 inbox를 읽지 못했으면 켜졌다는 알림을 미룬다. 먼저 적으면 놓친 경보가 없다고 알리게 된다."""
+
+        def poll(_):
+            if not self.rows("events"):
+                self.add("102002", "user1", datetime.now(KST) - timedelta(minutes=6))
+                raise OSError("inbox")
+
+        def step(_):
+            if judge.pop(0):
+                self.book.step()
+
+        judge = [False, True, True]
+        stop, left = engine.Stop(), iter(range(2))
+        with mock.patch.object(stop, "wait", lambda s: next(left, None) is None and stop.request()), self.assertLogs("soar_engine", "ERROR"):
+            engine.run(mock.Mock(poll=poll), mock.Mock(step=step), stop, Notifier(self.store, self.room, WINDOW))
+        self.assertEqual(self.room.texts, ["[엔진] 엔진이 켜졌습니다. 켜면서 본 경보 1건은 오래되어 기록만 했습니다."])
 
     def test_failing_messenger_does_not_stop_judging(self):
         self.room.fail = [Posted(error="연결하지 못함")]
@@ -311,6 +373,7 @@ class OldDbTest(unittest.TestCase):
         con = sqlite3.connect(self.path)
         con.execute("DROP INDEX unsent_notices")
         con.execute("DROP INDEX notice_bundles")
+        con.execute("DROP INDEX sent_notices")
         for c in NOTICE_ADDED:
             con.execute(f"ALTER TABLE notices DROP COLUMN {c}")
         con.commit()

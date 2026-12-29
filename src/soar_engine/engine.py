@@ -18,7 +18,7 @@ from soar_engine.blocker import BlockModule
 from soar_engine.ingest import Ingestor
 from soar_engine.notify import Notifier
 from soar_engine.playbook import Playbook
-from soar_engine.store import OPEN, Store, is_ours, stamp
+from soar_engine.store import OBSERVING, OPEN, Store, is_ours, stamp
 
 log = logging.getLogger("soar_engine")
 INTERVAL_S = 0.5
@@ -42,7 +42,9 @@ class Stop:
 
 def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop, notifier: Notifier | None = None) -> None:
     # 하나씩 따로 한다. inbox를 읽지 못해도 이미 저장한 경보는 오래되기 전에 판단해야 한다
-    parts = [ingestor.poll, *([playbook.step] if playbook else []), *([notifier.step] if notifier else [])]
+    parts = [ingestor.poll, *([playbook.step] if playbook else [])]
+    if notifier:
+        parts.append(lambda stopping: notifier.step(stopping, judged=wait == INTERVAL_S))  # 앞의 둘이 실패했으면 RETRY_S다
     while not stop.requested:
         wait = INTERVAL_S
         for part in parts:
@@ -78,7 +80,8 @@ def connect(rules: policy.Policy, kinds: set[str]) -> dict[str, BlockModule]:
 
 def connect_left(store: Store, rules: policy.Policy | None, modules: dict[str, BlockModule]) -> None:
     """막아 둔 IP가 남아 있는데 IP를 막지 않는 설정으로 켰으면, 풀 수 있게 IP 모듈도 준비한다. 못 하면 사람에게 알린다."""
-    left = [a for a in store.actions_in(*OPEN) if a["target_type"] == "ip"]
+    # planned는 아직 요청하지 않아 막히지 않았다
+    left = [a for a in store.actions_in(*OPEN) if a["target_type"] == "ip" and a["state"] != "planned"]
     if not left or "ip" in modules:
         return
     if rules and rules.mode == "respond" and rules.acl_id and rules.region:
@@ -126,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
             log.error("엔진의 DB가 아님: %s", args.db)
             return 2
         store = Store(args.db)
+        if rules and rules.mode == "observe":
+            store.quiet = OBSERVING
         ingestor = Ingestor(args.inbox, store)
         connect_left(store, rules, modules)
         playbook = Playbook(store, rules, modules) if rules else None
