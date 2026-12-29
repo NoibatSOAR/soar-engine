@@ -191,7 +191,7 @@ class NaclTest(unittest.TestCase):
         self.server.rules[10] = deny(IP)  # 조회한 뒤에 사람이 같은 주소를 걸었다
         self.assertEqual(self.nacl.block(IP, 10), Result("already_present"))
         self.server.rules[10] = deny(IP2)
-        self.assertEqual(self.nacl.block(IP, 10), Result("refused", error="NetworkAclEntryAlreadyExists"))
+        self.assertEqual(self.nacl.block(IP, 10), Result("refused", error="NetworkAclEntryAlreadyExists", retry_after=0))
         self.server.answers["DescribeNetworkAcls"] = [(500, "InternalError")]
         self.assertEqual(self.nacl.block(IP, 10).status, "refused")  # 확인하지 못해도 이 요청이 바꾼 것은 없다
         self.assertEqual(self.server.rules[10], deny(IP2))
@@ -268,8 +268,24 @@ class NaclTest(unittest.TestCase):
         for error, want in ((EndpointConnectionError(endpoint_url=url), "refused"), (ConnectTimeoutError(endpoint_url=url), "refused"),
                             (SSLError(endpoint_url=url, error="x"), "no_answer")):  # fmt: skip
             with self.subTest(error=error), mock.patch("botocore.httpsession.URLLib3Session.send", side_effect=error):
-                self.assertEqual(self.nacl.block(IP, 10), Result(want, error=type(error).__name__))
-                self.assertEqual(self.nacl.lookup(IP).status, "unreadable")
+                again = 0 if want == "refused" else None
+                self.assertEqual(self.nacl.block(IP, 10), Result(want, error=type(error).__name__, retry_after=again))
+                self.assertEqual(self.nacl.lookup(IP), Result("unreadable", error=type(error).__name__, retry_after=again))
+
+    def test_which_failures_are_worth_trying_again(self):
+        """권한 없음처럼 다시 해도 같은 실패에는 retry_after가 없다."""
+        for answer, again in (((503, "RequestLimitExceeded"), 0), ((500, "InternalError"), 0), ((503, "Unavailable"), 0), ("close", 0),
+                              ("wait", 0), ((403, "UnauthorizedOperation"), None), ((401, "AuthFailure"), None),
+                              ((400, "InvalidNetworkAclID.NotFound"), None), ((400, "SomethingNew"), None)):  # fmt: skip
+            self.server.reset()
+            self.server.answers["DescribeNetworkAcls"] = [answer]
+            with self.subTest(answer=answer):
+                self.assertEqual(self.nacl.lookup(IP).retry_after, again)
+        for answer, again in (((503, "RequestLimitExceeded"), 0), ((403, "UnauthorizedOperation"), None),
+                              ((400, "NetworkAclEntryLimitExceeded"), None)):  # fmt: skip
+            self.server.answers["CreateNetworkAclEntry"] = [answer]
+            with self.subTest(answer=answer):
+                self.assertEqual(self.nacl.block(IP, 10).retry_after, again)
 
     def test_timeout(self):
         self.server.answers["CreateNetworkAclEntry"] = ["wait"]
@@ -335,6 +351,28 @@ class EngineTest(ActBase):
         self.attack(IP)
         self.assertEqual((self.action()["state"], self.action()["error"]), ("failed", "UnauthorizedOperation"))
         self.assertNotIn("arn:", "\n".join(self.store.db.iterdump()))
+
+    def test_request_limit_then_blocked(self):
+        self.server.answers["CreateNetworkAclEntry"] = [(503, "RequestLimitExceeded")]
+        self.attack(IP)
+        self.assertEqual(self.action()["state"], "planned")
+        self.pass_time(5)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.server.rules[10]), ("active", deny(IP)))
+        self.assertEqual(len(self.server.asked("CreateNetworkAclEntry")), 2)
+
+    def test_lost_request_is_read_before_asking_again(self):
+        """답을 못 받았고 규칙도 없다. 읽어 본 다음에 같은 번호로 다시 막는다."""
+        self.server.answers["CreateNetworkAclEntry"] = ["close"]
+        self.attack(IP)
+        self.assertEqual(self.action()["state"], "unknown")
+        self.waited()
+        self.server.seen.clear()
+        self.book.step()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual(self.server.asked()[:2], ["DescribeNetworkAcls", "CreateNetworkAclEntry"])
+        self.assertEqual((self.action()["state"], self.server.rules[10]), ("active", deny(IP)))
 
     def test_somebody_changed_the_rule(self):
         self.attack(IP)

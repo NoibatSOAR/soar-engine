@@ -79,10 +79,10 @@ class ActBase(Base):
     def states(self, action_id=1):
         return [t["what"] for t in self.rows("timeline", where=f"action_id = {action_id}")]
 
-    def waited(self):
+    def waited(self, wait=store.APPLY_WAIT):
         """요청한 지 오래 지난 것으로 한다."""
         with self.store.db:
-            old = stamp(datetime.now(KST) - store.APPLY_WAIT)
+            old = stamp(datetime.now(KST) - wait)
             self.store.db.execute(
                 "UPDATE actions SET requested_at = ?, releasing_at = iif(doing = 'release', ?, releasing_at)", (old, old)
             )
@@ -408,6 +408,7 @@ class UpkeepTest(ActBase):
         self.unsure(*(f"8.8.8.{i}" for i in range(5)))
         self.assertEqual(self.judge("100150", IP2, datetime.now(KST)), ("notify", "limit"))
         self.ip.on.clear()
+        self.waited(store.LATE_WAIT)
         self.book.step()
         self.pass_time(60)
         self.book.step()
@@ -433,6 +434,315 @@ class UpkeepTest(ActBase):
             self.book.step()
             self.pass_time(60)
         self.assertEqual((self.log, self.action()["state"]), ([], "unknown"))
+
+
+BUSY = Result("refused", error="429 rate_limited", retry_after=0.0)
+UNREAD = Result("unreadable", error="연결하지 못함", retry_after=0.0)
+LOST = Result("no_answer", error="ReadTimeoutError")
+
+
+class RetryTest(ActBase):
+    """실패한 조치를 기다렸다 다시 한다. 기다리는 동안 다른 일은 멈추지 않는다."""
+
+    def told(self, reason):
+        return [n["body"] for n in self.rows("notices", where=f"reason = '{reason}'")]
+
+    def planned_ago(self, **by):
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET planned_at = ?", (stamp(datetime.now(KST) - timedelta(**by)),))
+
+    def test_refused_or_unread_is_tried_again(self):
+        for name, answer in (("lookup", UNREAD), ("block", BUSY)):
+            for kind, module, rule, target in (("ip", self.ip, "100150", IP), ("account", self.account, "102002", "user1")):
+                with self.subTest(name=name, kind=kind):
+                    self.setUp()
+                    module = getattr(self, kind)
+                    module.answers[name] = [answer]
+                    self.assertEqual(self.judge(rule, target, datetime.now(KST)), ("act", "rule"))
+                    self.assertEqual((self.action()["state"], self.action()["error"]), ("planned", answer.error))
+                    self.log.clear()
+                    self.pass_time(4.9)
+                    self.book.step()
+                    self.assertEqual(self.log, [])
+                    self.pass_time(0.1)
+                    self.book.step()
+                    self.assertEqual((self.log, self.action()["state"]), (["lookup", "block", "check"], "active"))
+                    self.assertIsNone(self.action()["error"])
+                    self.assertEqual([n["reason"] for n in self.rows("notices")], ["retrying", "active"])
+                    self.assertIn(f"{answer.error}. ", self.told("retrying")[0])
+        self.sleep.assert_not_called()
+
+    def test_waits_longer_each_time_and_tells_once(self):
+        self.account.answers["block"] = [BUSY] * 6
+        self.suspend()
+        for wait in (5, 15, 30, 60, 60):
+            self.log.clear()
+            self.pass_time(wait - 1)
+            self.book.step()
+            self.assertEqual(self.log, [])
+            self.pass_time(1)
+            self.book.step()
+            self.assertEqual(self.log, ["lookup", "block"])
+        self.assertEqual(len(self.rows("notices")), 1)
+
+    def test_waits_as_long_as_the_messenger_says(self):
+        self.account.answers["block"] = [replace(BUSY, retry_after=59.0)]
+        self.suspend()
+        self.pass_time(58)
+        self.book.step()
+        self.assertEqual(self.action()["state"], "planned")
+        self.pass_time(1)
+        self.book.step()
+        self.assertEqual(self.action()["state"], "active")
+
+    def test_ends_after_five_minutes(self):
+        self.account.answers["block"] = [BUSY, BUSY]
+        self.suspend()
+        self.planned_ago(minutes=4, seconds=58)
+        self.pass_time(5)
+        self.book.step()
+        self.assertEqual(self.action()["state"], "planned")
+        self.pass_time(2)  # 남은 시간이 정해진 간격보다 짧으면 그때 바로 끝맺는다
+        self.planned_ago(minutes=5)
+        self.log.clear()
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log), ("failed", []))
+        self.assertEqual(self.told("failed"), ["[실패] user1 계정 정지를 하지 않았습니다. 5분 안에 하지 못함. 마지막 이유: 429 rate_limited (A-1)"])
+        self.assertEqual(self.store.suspended_since("", False), set())  # 정지하지 않았으므로 상한의 자리를 돌려준다
+
+    def test_same_error_is_not_repeated(self):
+        """권한 없음처럼 다시 해도 같은 오류는 바로 끝낸다. 다시 하다가 만나도 그렇다."""
+        denied = Result("refused", error="UnauthorizedOperation")
+        self.ip.answers["block"] = [denied]
+        self.judge("100150", IP, datetime.now(KST))
+        self.assertEqual(self.action()["state"], "failed")
+        self.ip.answers["block"] = [BUSY, denied]
+        self.judge("100150", IP2, datetime.now(KST))
+        self.pass_time(5)
+        self.book.step()
+        self.assertEqual(self.action()["state"], "failed")
+        self.log.clear()
+        for _ in range(10):
+            self.pass_time(60)
+            self.book.step()
+        self.assertEqual(self.log, [])
+        self.assertEqual(len(self.told("failed")), 2)
+
+    def test_what_the_next_lookup_finds(self):
+        for answer, reason in ((Result("blocked"), "already_outside"), (Result("protected", error="owner"), "failed"),
+                               (Result("no_account", error="404"), "failed"), (Result("unreadable", error="401"), "failed")):  # fmt: skip
+            with self.subTest(answer=answer):
+                self.setUp()
+                self.account.answers["lookup"] = [UNREAD, answer]
+                self.suspend()
+                self.pass_time(5)
+                self.book.step()
+                self.assertEqual((self.action()["state"], self.last("notices")["reason"]), ("failed", reason))
+                self.assertNotIn("block", self.log)
+
+    def test_called_off_while_waiting(self):
+        """기다리는 사이에 하지 않아야 할 까닭이 생기면 요청하지 않는다."""
+        def new_run():
+            self.store.start_run("2차")
+
+        def exempt():
+            self.policy = replace(self.policy, exempt_users=frozenset({"user1"}))
+            self.restart()
+
+        def only_notify():
+            self.policy = replace(self.policy, notify_only_rules=frozenset({"102001", "102002"}))
+            self.restart()
+
+        def person():
+            self.judge("102005", "user1", datetime.now(KST), actor="admin1")
+
+        for reason in (new_run, exempt, only_notify, person):
+            with self.subTest(reason=reason.__name__):
+                self.setUp()
+                self.account.answers["block"] = [BUSY]
+                self.suspend(at=datetime.now(KST) - timedelta(seconds=1))
+                self.log.clear()
+                reason()
+                self.pass_time(5)
+                self.book.step()
+                self.assertEqual((self.action()["state"], self.log), ("failed", []))
+                self.assertTrue(self.told("failed"))
+
+    def test_ip_rule_changed_to_notify_while_waiting(self):
+        self.ip.answers["block"] = [BUSY]
+        self.judge("100150", IP, datetime.now(KST))
+        self.policy = replace(self.policy, admin_login_action="notify")
+        self.restart()
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.ip.on), ("failed", {}))
+
+    def test_waiting_target_is_not_asked_again_by_new_alerts(self):
+        self.account.answers["block"] = [BUSY]
+        self.suspend()
+        self.log.clear()
+        for _ in range(3):
+            self.assertEqual(self.suspend(), ("record", "already"))
+        self.assertEqual((self.log, len(self.rows("actions"))), ([], 1))
+
+    def test_others_go_on_while_one_waits(self):
+        """기다리는 동안 다른 경보를 판단하고, 시간이 된 IP를 푼다."""
+        at = datetime.now(KST) - timedelta(minutes=20)
+        self.put_action("active", IP2, at=at, rule_number=10, accepted_at=stamp(at))
+        self.ip.on[IP2] = 10
+        self.account.answers["block"] = [BUSY]
+        self.suspend("user1")
+        self.add("102002", "user2", datetime.now(KST))
+        self.assertEqual(self.book.step(), {("act", "rule"): 1})
+        self.assertEqual({a["target_value"]: a["state"] for a in self.rows("actions")},
+                         {IP2: "released", "user1": "planned", "user2": "active"})  # fmt: skip
+        self.sleep.assert_not_called()
+
+    def test_restart_keeps_trying(self):
+        self.account.answers["block"] = [BUSY, BUSY]
+        self.suspend()
+        self.restart()
+        self.book.step()
+        self.assertEqual((self.action()["state"], len(self.told("retrying"))), ("planned", 1))
+        self.pass_time(5)
+        self.book.step()
+        self.assertEqual(self.action()["state"], "active")
+
+    def test_lost_answer_is_read_then_asked_again(self):
+        self.ip.answers["block"] = [LOST]
+        self.judge("100150", IP, datetime.now(KST))
+        self.assertEqual(self.action()["state"], "unknown")
+        self.log.clear()
+        self.book.step()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual(self.log, ["check"])  # 요청한 지 30초가 안 됐으면 늦게 보이는 것일 수 있다
+        self.waited()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.log, self.action()["state"], self.ip.on), (["check"] * 2 + ["block", "check"], "active", {IP: 10}))
+        self.assertEqual(len(self.told("unknown")), 1)
+
+    def test_lost_answer_but_it_was_there(self):
+        """요청이 처리됐는데 답만 잃었으면 다시 요청하지 않는다."""
+        self.ip.answers["block"] = [LOST]
+        self.judge("100150", IP, datetime.now(KST))
+        self.ip.on[IP] = 10
+        self.waited()
+        self.log.clear()
+        self.book.step()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.log, self.action()["state"]), (["check"], "active"))
+
+    def test_first_request_lands_just_before_the_second(self):
+        self.ip.answers["block"] = [LOST, Result("already_present")]
+        self.judge("100150", IP, datetime.now(KST))
+        self.waited()
+        self.ip.answers["check"] = [Result("absent")]
+        self.ip.on[IP] = 10
+        self.book.step()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual(self.action()["state"], "active")  # 남이 막은 것으로 닫으면 아무도 풀지 않는다
+
+    def test_late_rule_is_not_forgotten(self):
+        """막혔는데 AWS에 늦게 보인다. 5분까지는 닫지 않고 다시 읽는다."""
+        for first in (LOST, Result("accepted")):
+            with self.subTest(first=first.status):
+                self.setUp()
+                self.ip.answers["block"] = [first]
+                self.judge("100150", IP, datetime.now(KST))
+                self.book._no_more.add(1)
+                self.waited(timedelta(minutes=4, seconds=50))
+                self.book.step()
+                for _ in range(3):
+                    self.pass_time(60)
+                    self.book.step()
+                self.assertEqual(self.action()["state"], "unknown")
+                self.ip.on[IP] = 10
+                self.pass_time(60)
+                self.book.step()
+                self.assertEqual(self.action()["state"], "active")
+
+    def test_closed_when_never_seen(self):
+        self.ip.answers["block"] = [LOST]
+        self.judge("100150", IP, datetime.now(KST))
+        self.planned_ago(minutes=6)
+        self.waited(store.LATE_WAIT)
+        self.book.step()
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log.count("block")), ("failed", 1))
+
+    def test_person_releases_before_the_rule_is_seen(self):
+        """막은 것이 아직 안 보일 때 해제 명령을 내려도, 5분까지는 풀린 것으로 닫지 않는다."""
+        self.ip.answers["block"] = [LOST]
+        self.judge("100150", IP, datetime.now(KST))
+        self.waited()
+        a = self.store.begin_release("A-1", "팀원", "test")
+        self.assertEqual(self.store.finish_release(a, Result("already_absent")), "unknown")
+
+    def test_denied_when_asked_again_is_only_read(self):
+        self.ip.answers["block"] = [LOST, Result("refused", error="UnauthorizedOperation")]
+        self.judge("100150", IP, datetime.now(KST))
+        self.waited()
+        self.book.step()
+        for _ in range(3):
+            self.pass_time(60)
+            self.book.step()
+            self.waited()
+        self.assertEqual((self.action()["state"], self.log.count("block")), ("unknown", 2))
+
+    def test_number_went_to_another_ip(self):
+        """답을 못 받은 사이 그 번호로 다른 IP를 막았다. 새 번호를 받아 막는다."""
+        self.ip.answers["block"] = [LOST]
+        self.judge("100150", IP, datetime.now(KST))
+        self.judge("100150", IP2, datetime.now(KST))
+        self.assertEqual(self.ip.on, {IP2: 10})
+        self.waited()
+        self.book.step()
+        self.ip.answers["block"] = [Result("refused", error="NetworkAclEntryAlreadyExists", retry_after=0.0)]
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual((self.rows("actions")[0]["state"], self.rows("actions")[0]["doing"]), ("planned", None))
+        self.pass_time(5)
+        self.book.step()
+        self.assertEqual((self.ip.on, self.rows("actions")[0]["state"]), ({IP: 11, IP2: 10}, "active"))
+
+
+class JustReleasedTest(ActBase):
+    """방금 푼 IP가 다시 공격한다. AWS가 잠깐 옛 상태를 줄 수 있다."""
+
+    def setUp(self):
+        super().setUp()
+        at = datetime.now(KST) - timedelta(minutes=20)
+        self.put_action("active", IP, at=at, rule_number=10, accepted_at=stamp(at))
+        self.ip.on[IP] = 10
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.ip.on), ("released", {}))
+
+    def attack(self, number=10, times=1):
+        self.ip.answers["lookup"] = [Result("blocked", rule_number=number)] * times
+        return self.judge("100150", IP, datetime.now(KST) + timedelta(milliseconds=5))
+
+    def test_old_answer_is_read_again(self):
+        self.assertEqual(self.attack(), ("act", "rule"))
+        self.assertEqual(self.action()["state"], "planned")
+        self.pass_time(5)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.ip.on), ("active", {IP: 10}))
+
+    def test_another_number_is_a_person(self):
+        self.assertEqual(self.attack(number=60), ("record", "already_outside"))
+
+    def test_still_there_after_30_seconds_is_a_person(self):
+        self.attack(times=2)
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET released_at = ? WHERE action_id = 1", (stamp(datetime.now(KST) - store.APPLY_WAIT),))
+        self.pass_time(5)
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.last("notices")["reason"]), ("failed", "already_outside"))
+        self.assertNotIn("block", self.log)
 
 
 class BrokenTest(ActBase):
@@ -1214,9 +1524,23 @@ class StoppedTest(ActBase):
     def test_before_requested_is_saved(self):
         self.crash(self.store, "begin_request")
         self.assertEqual(self.action()["state"], "planned")
-        self.assertEqual(self.book.step(), {})
-        self.assertEqual((self.action()["state"], self.action()["error"]), ("failed", "요청 전에 꺼짐"))
-        self.assertEqual((self.last("notices")["reason"], self.log), ("failed", ["lookup"]))
+        self.assertEqual(self.book.step(), {})  # 보낸 적이 없으므로 다시 조회해 이어서 한다
+        self.assertEqual((self.action()["state"], self.log), ("active", ["lookup", "lookup", "block", "check"]))
+
+    def test_too_long_before_it_was_started_again(self):
+        self.crash(self.store, "begin_request")
+        with self.store.db:
+            self.store.db.execute("UPDATE actions SET planned_at = ?", (stamp(datetime.now(KST) - timedelta(minutes=5)),))
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.log), ("failed", ["lookup"]))
+        self.assertIn("5분 안에 하지 못함. 마지막 이유: 요청 전에 꺼짐", self.last("notices")["body"])
+
+    def test_started_again_in_observe_mode(self):
+        """관찰 모드로 바꿔 켰으면 이어서 하지 않고 닫는다."""
+        self.crash(self.store, "begin_request")
+        self.book = Playbook(self.store, replace(self.policy, mode="observe"), {"account": self.account})
+        self.book.step()
+        self.assertEqual((self.action()["state"], self.action()["error"], self.log), ("failed", "요청 전에 꺼짐", ["lookup"]))
 
     def test_before_request_is_sent(self):
         self.crash(self.account, "block")

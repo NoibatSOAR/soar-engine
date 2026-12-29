@@ -4,7 +4,10 @@ judge는 계산만 한다. 경보, 정책, DB에서 읽은 기록, 지금 시각
 네트워크와 시계를 쓰지 않는다. 그래서 저장된 경보를 나중에 다시 돌려도 같은 답이 나온다.
 
 조치는 조회 → 판단과 "예정" 저장 → "요청함" 저장 → 요청 → 확인 순서로 한다. 저장을 끝낸 뒤에 요청을 보내므로
-언제 꺼져도 무엇을 하던 중인지 DB에 남는다. 다시 켜지면 읽어서 확정할 뿐 요청을 다시 보내지 않는다.
+언제 꺼져도 무엇을 하던 중인지 DB에 남는다. 요청을 보냈으면 다시 켜졌을 때 먼저 읽어서 확정한다.
+
+기다렸다 다시 하면 될 수 있는 실패는 "예정"으로 두고, upkeep이 때가 되면 다시 한다. 자면서 기다리지 않으므로
+그동안 다른 경보의 판단과 IP 해제가 이어진다. 요청의 답을 못 받았으면 읽어서 걸려 있지 않을 때만 다시 요청한다.
 """
 
 import ipaddress
@@ -20,16 +23,17 @@ from soar_engine.blocker import BlockModule, Result, call, verify, where
 from soar_engine.msgacct import NAME
 from soar_engine.policy import NO_ACCOUNT_RULE, Policy
 from soar_engine.store import (
+    APPLY_WAIT,
     KST,
     NOT_RELEASED,
     OPEN,
-    TOO_EARLY,
     StateChanged,
     Store,
     action_notice,
     blocked_again_notice,
     just_asked,
     stamp,
+    too_early,
     unsure_notice,
 )
 
@@ -37,8 +41,9 @@ log = logging.getLogger("soar_engine.playbook")
 
 RELEASE_WAIT = timedelta(seconds=60)  # 해제 명령이 보통 이 안에 끝난다. 넘으면 도중에 꺼진 것으로 본다
 OTHER_ACL = "지금 설정과 다른 네트워크 ACL에 막은 것이라 실제 상태를 확인하지 않음"
+NEW_RUN = "요청하기 전에 새 테스트 실행이 시작됨"
 AGAIN_S = 60.0  # 결과 불명인 조치를 다시 읽거나, 풀지 못한 IP를 다시 푸는 간격
-
+BACKOFF_S = (5.0, 15.0, 30.0, 60.0)  # 실패한 조치를 다시 하기까지 쉬는 시간. 마지막 것을 되풀이한다
 
 REASONS = {
     "unknown_rule": "코드가 모르는 룰",
@@ -228,6 +233,8 @@ def _is_exempt(event: dict, policy: Policy) -> bool:
 def _already(action: dict, policy: Policy, at: datetime, now: datetime) -> tuple[str, str]:
     """이미 조치한 대상의 경보. 조치를 확인한 뒤에 난 것이면 실제로 아직 걸려 있는지 읽어 봐야 한다. 처리와 설명."""
     name, state = f"A-{action['action_id']}", action["state"]
+    if state == "planned":
+        return "record", f"{name} 조치를 다시 하려고 기다리는 중"
     if state == "active" and at <= _time(action["effect_at"] or action["confirmed_at"]):
         return "record", f"{name} 조치를 확인하기 전의 경보"
     if state == "releasing" and now - _time(action["releasing_at"]) <= RELEASE_WAIT:
@@ -238,6 +245,16 @@ def _already(action: dict, policy: Policy, at: datetime, now: datetime) -> tuple
     if not policy.covers(action):
         return "notify", f"{name} {OTHER_ACL}. 지금 ACL에서는 막혀 있지 않을 수 있음"
     return "read", ""
+
+
+def _doing(action: dict) -> str:
+    """결과를 모르는 요청이 차단(block)인지 해제(release)인지."""
+    return action["doing"] if action["state"] == "unknown" else "release" if action["state"] == "releasing" else "block"
+
+
+def _can_ask(kind: str, found: Result) -> bool:
+    """조회한 답이 조치를 요청해도 되는 상태인지."""
+    return found.status == "not_blocked" and (kind != "ip" or found.free_number is not None)
 
 
 def _time(text: str) -> datetime:
@@ -265,6 +282,8 @@ class Playbook:
         self.modules = (modules or {}) if policy.mode == "respond" else {}
         self.run = store.start_run("첫 실행", only_first=True)
         self._not_before: dict[int, float] = {}  # 조치 번호마다 다시 볼 때(time.monotonic). 껐다 켜면 처음부터 센다
+        self._tries: Counter = Counter()  # 조치 번호마다 다시 하기로 한 횟수
+        self._no_more: set[int] = set()  # 다시 요청해도 같은 오류가 나는 조치. 읽기만 한다
         self._broken: dict[int, float] = {}  # recover가 예외를 낸 조치를 다시 볼 때
 
     def _module(self, a: dict) -> BlockModule | None:
@@ -320,9 +339,9 @@ class Playbook:
     # ---- 조치. 대응 모드에서만 온다
     def _act(self, event: dict, v: Verdict, now: datetime) -> tuple[str, str]:
         kind, target = event["target_type"], event["target_value"]
-        module = self.modules[kind]
-        found = call(module.lookup, target, broken="unreadable")
-        if found.status != "not_blocked" or (kind == "ip" and found.free_number is None):
+        found = self._lookup(kind, target)
+        ready = _can_ask(kind, found)
+        if not ready and found.retry_after is None:
             outcome, reason = {
                 "blocked": ("record", "already_outside"),
                 "protected": ("notify", "exempt"),
@@ -333,30 +352,109 @@ class Playbook:
             return self._save(event, replace(v, outcome=outcome, reason=reason, detail=detail), now)
 
         action = self._new_action(event, v, "planned", now)
-        action |= {"rule_number": found.free_number, "before_state": found.status}
+        if ready:
+            action |= {"rule_number": found.free_number, "before_state": found.status}
         if kind == "ip":
             action |= {"acl_id": self.policy.acl_id, "region": self.policy.region}
-        ref = f"A-{self._write(event, v, now, action)}"
-        action = self.store.get_action(ref)
-        if not self.store.begin_request(action):  # 새 실행보다 먼저 난 경보로는 조치하지 않는다
-            why = "요청하기 전에 새 테스트 실행이 시작됨"
-            note = action_notice(action, "failed", "block", f"[실패] {{}} 하지 않았습니다. {why}")
-            self.store.change_state(action, "failed", note, error=why)
-            return v.outcome, v.reason
-        sent = call(module.block, target, found.free_number, broken="no_answer")
-        action = self.store.get_action(ref)
-        if sent.status == "already_present":  # 조회한 뒤에 사람이 먼저 걸었다. 엔진의 조치로 적으면 그 사람의 것을 풀게 된다
+        action = self.store.get_action(f"A-{self._write(event, v, now, action)}")
+        wait = self._request(action) if ready else self._later(action, found)
+        if wait is not None:
+            self._not_before[action["action_id"]] = time.monotonic() + wait
+        return v.outcome, v.reason
+
+    def _lookup(self, kind: str, target: str) -> Result:
+        """조치하기 전에 지금 상태를 읽는다. 방금 푼 규칙이 아직 보이는 것은 옛 답이므로 다시 읽게 한다."""
+        found = call(self.modules[kind].lookup, target, broken="unreadable")
+        if kind == "ip" and found.status == "blocked" and self.store.just_released(target, found.rule_number):
+            return Result("unreadable", error="방금 푼 규칙이 아직 보임", retry_after=0.0)
+        return found
+
+    def _request(self, a: dict, **fields: object) -> float | None:
+        """예정이거나 걸려 있지 않은 조치를 요청하고 확인한다. 기다렸다 다시 할 것이면 그때까지의 초를 돌려준다."""
+        change = self.store.change_state
+        if not self.store.begin_request(a, **fields):  # 새 실행보다 먼저 난 경보로는 조치하지 않는다
+            if a["state"] == "planned":
+                self._give_up(a, NEW_RUN)
+            return None
+        module, a = self.modules[a["target_type"]], self.store.get_action(f"A-{a['action_id']}")
+        sent = call(module.block, a["target_value"], a["rule_number"], broken="no_answer")
+        a = self.store.get_action(f"A-{a['action_id']}")
+        if sent.status == "already_present" and not a["doing"]:
+            # 조회한 뒤에 사람이 먼저 걸었다. 엔진의 조치로 적으면 그 사람의 것을 풀게 된다
             why = "[이미 조치됨] {} 하려 했으나 그 사이에 엔진 밖에서 먼저 조치했습니다."
-            error = "그 사이에 엔진 밖에서 조치됨"
-            self.store.change_state(action, "failed", action_notice(action, "already_outside", "block", why), error=error)
+            change(a, "failed", action_notice(a, "already_outside", "block", why), error="그 사이에 엔진 밖에서 조치됨")
+        elif sent.status == "refused" and sent.retry_after is not None:
+            return self._later(a, sent)
+        elif sent.status == "refused" and a["doing"]:  # 앞서 답을 못 받은 요청이 늦게 보일 수 있어 닫지 않고 읽기만 한다
+            self._no_more.add(a["action_id"])
+            change(a, "unknown", error=sent.error)
         elif sent.status == "refused":
             why = f"[실패] {{}} 하지 못했습니다. {sent.error or '거절됨'}"
-            self.store.change_state(action, "failed", action_notice(action, "failed", "block", why), error=sent.error)
+            change(a, "failed", action_notice(a, "failed", "block", why), error=sent.error)
         else:
             if sent.status == "accepted":  # 확인하지 못한 채 풀려도 걸었던 것은 사실이라 상한에 세야 한다
-                action = self.store.set_time(action, "accepted_at", sent.at)
-            self.settle(action, self.policy.verify_attempts)
-        return v.outcome, v.reason
+                a = self.store.set_time(a, "accepted_at", sent.at)
+            self.settle(a, self.policy.verify_attempts)
+        return None
+
+    def _later(self, a: dict, result: Result) -> float:
+        """기다렸다 다시 하기로 하고 이유를 적는다. 다시 할 때까지의 초를 돌려준다. 알림은 처음 한 번만 남긴다."""
+        error, tried = result.error or "실패함", self._tries[a["action_id"]]
+        self._tries[a["action_id"]] += 1
+        fields = {"error": error}
+        if a["doing"] and self.store.number_used(a):
+            fields["doing"] = None  # 그 번호에 다른 IP가 들어갔으니 앞의 요청은 걸리지 않았다. 새 번호로 처음부터 한다
+        elif a["doing"]:  # 답을 못 받은 요청이 앞에 있다. 상태를 읽어 보고 다시 요청해야 한다
+            self.store.change_state(a, "unknown", error=error)
+            return max(AGAIN_S, result.retry_after)
+        until, note = _time(a["planned_at"]) + self.policy.stale_after, None
+        if a["error"] is None:
+            text = f"[다시 하는 중] {{}} 아직 하지 못했습니다. {error}. {until.astimezone(KST):%H:%M:%S}까지 다시 합니다."
+            note = action_notice(a, "retrying", "block", text)
+        self.store.change_state(a, "planned", note, **fields)
+        left = (until - datetime.now().astimezone()).total_seconds()  # 끝날 때가 되면 바로 끝맺는다
+        return min(max(BACKOFF_S[min(tried, len(BACKOFF_S) - 1)], result.retry_after), max(left, 0.0))
+
+    def _try(self, a: dict) -> float | None:
+        """예정으로 남은 조치를 다시 해 본다. 또 기다려야 하면 그때까지의 초를 돌려준다."""
+        if why := self._called_off(a):
+            self._give_up(a, why)
+            return None
+        kind, found = a["target_type"], self._lookup(a["target_type"], a["target_value"])
+        if _can_ask(kind, found):
+            return self._request(a, rule_number=found.free_number, before_state=found.status)
+        if found.retry_after is not None:
+            return self._later(a, found)
+        if found.status == "blocked":
+            text = "[이미 조치됨] {} 하려 했으나 이미 엔진 밖에서 조치돼 있습니다."
+            note = action_notice(a, "already_outside", "block", text)
+            self.store.change_state(a, "failed", note, error="이미 엔진 밖에서 조치됨")
+        else:
+            self._give_up(a, found.error or found.status)
+        return None
+
+    def _give_up(self, a: dict, why: str) -> None:
+        note = action_notice(a, "failed", "block", f"[실패] {{}} 하지 않았습니다. {why}")
+        self.store.change_state(a, "failed", note, error=why)
+
+    def _called_off(self, a: dict) -> str:
+        """기다리는 사이에 하지 않아야 할 까닭이 생겼으면 그 이유. 껐다 켜며 정책이 바뀌었을 수도 있다."""
+        now, policy = datetime.now().astimezone(), self.policy
+        if now - _time(a["planned_at"]) >= policy.stale_after:
+            minutes = f"{policy.stale_after.total_seconds() / 60:g}"
+            return f"{minutes}분 안에 하지 못함. 마지막 이유: {a['error'] or '요청 전에 꺼짐'}"
+        if a["run_id"] != self.store.current_run()["run_id"]:
+            return NEW_RUN
+        if _is_exempt(a, policy):
+            return REASONS["exempt"]
+        event = self.store.event_of(a) or {}
+        actions = {"waf": policy.waf_action, "admin_login": policy.admin_login_action}
+        if actions.get(event.get("kind")) == "notify" or event.get("rule_id") in policy.notify_only_rules:
+            return REASONS["by_policy"]
+        released = self.store.last_release(a["target_type"], a["target_value"], stamp(now))
+        if released and released > (a["first_alert_at"] or a["planned_at"]):
+            return "그 사이에 사람이 풂"
+        return ""
 
     def _look(self, event: dict, v: Verdict) -> Verdict | None:
         """걸려 있는 조치의 실제 상태를 읽어 판단 v를 끝맺는다. None이면 기록이 바뀌었으니 다시 판단하라는 뜻이다."""
@@ -375,7 +473,7 @@ class Playbook:
             return replace(v, outcome="notify", reason="still_after", detail=name)
         if found.status == "absent" and not just_asked(a, found.at):
             return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside", closed_at=found.at)
-        why = TOO_EARLY if found.status == "absent" else found.error or "읽지 못함"
+        why = f"걸려 있지 않으나 {too_early(a)}" if found.status == "absent" else found.error or "읽지 못함"
         return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {why}")
 
     def _look_released(self, v: Verdict) -> Verdict:
@@ -395,12 +493,15 @@ class Playbook:
         if found.status == "present":
             why = "아직 걸려 있어 기록을 닫지 않음. 조치하기 전에 풀었거나, 푼 뒤에 다시 건 것"
         else:
-            why = f"기록을 닫지 않음. {TOO_EARLY if found.status == 'absent' else found.error or '읽지 못함'}"
+            seen = f"걸려 있지 않으나 {too_early(a)}" if found.status == "absent" else found.error or "읽지 못함"
+            why = f"기록을 닫지 않음. {seen}"
         return replace(v, closes="", detail=f"A-{a['action_id']}, {why}. {v.detail}")
 
     def recover(self) -> None:
         """도중에 꺼졌거나 DB 오류로 멈춘 조치를 정리한다. 요청을 다시 보내지 않는다."""
         for a in self.store.actions_in("planned", "requested", "releasing"):
+            if a["state"] == "planned" and self._module(a):
+                continue  # 아직 요청하지 않은 것이라 upkeep이 이어서 한다
             if a["state"] == "releasing":  # 해제 명령이 아직 하고 있을 수 있다
                 if not self._module(a):
                     continue
@@ -427,31 +528,50 @@ class Playbook:
         self.store.add_notice(action_notice(a, "error", doing, text), once=True)
 
     def upkeep(self) -> None:
-        """시간이 된 IP 차단을 풀고, 결과 불명인 조치를 다시 읽는다. 같은 조치는 1분에 한 번만 다룬다.
+        """시간이 된 IP 차단을 풀고, 결과 불명인 조치를 다시 읽고, 실패한 조치를 다시 한다.
+
+        실패한 조치는 정해 둔 때에, 나머지는 같은 조치를 1분에 한 번만 다룬다.
 
         결과 불명을 두면 새 경보가 올 때까지 확정되지 않고 상한의 자리를 차지한다.
         한 번에 하나만 한다. 몇 초가 걸릴 수 있어, 여럿을 이어서 하면 그동안 새 경보를 판단하지 못한다.
         """
         now, waiting, ready = time.monotonic(), {}, []
-        for a in self.store.actions_in("active", "unknown") if self.modules else []:
+        for a in self.store.actions_in("planned", "active", "unknown") if self.modules else []:
             if not self._module(a) or a["state"] == "active" and not self._expired(a):
                 continue
-            first = now if a["state"] == "active" else now + AGAIN_S  # 결과 불명은 방금 끝까지 읽어 본 것이다
+            first = now + AGAIN_S if a["state"] == "unknown" else now  # 결과 불명은 방금 끝까지 읽어 본 것이다
             waiting[a["action_id"]] = at = self._not_before.get(a["action_id"], first)
             if at <= now:
                 ready.append((at, a["action_id"], a))
         self._not_before = waiting
+        self._tries = Counter({i: n for i, n in self._tries.items() if i in waiting})
+        self._no_more &= waiting.keys()
         if ready:
             due = min(ready)[2]  # 가장 오래 기다린 것부터. 번호순이면 AWS가 느릴 때 뒤쪽은 차례가 오지 않는다
+            wait = None
             try:
                 if due["state"] == "active":
                     self._release_expired(due)
+                elif due["state"] == "planned":
+                    wait = self._try(due)
                 else:
-                    self.settle(due, 1)
+                    found = self._read(due, 1)
+                    if self._not_there(due, found):
+                        wait = self._request(due)
+                    else:
+                        self._conclude(due, found)
             except Exception as e:
                 self._broke(due, e)
             finally:
-                waiting[due["action_id"]] = time.monotonic() + AGAIN_S
+                waiting[due["action_id"]] = time.monotonic() + (AGAIN_S if wait is None else wait)
+
+    def _not_there(self, a: dict, found: Result) -> bool:
+        """답을 못 받은 요청이 걸리지 않은 것으로 보여 다시 요청해도 되는지. 늦게 보이는 것일 수 있어 30초는 지나야 한다."""
+        lost = a["doing"] == "block" and not a["accepted_at"] and found.status == "absent"
+        return (
+            lost and not just_asked(a, found.at, wait=APPLY_WAIT) and a["action_id"] not in self._no_more
+            and not self._called_off(a)
+        )  # fmt: skip
 
     def _expired(self, a: dict) -> bool:
         held = datetime.now().astimezone() - _time(a["confirmed_at"])
@@ -500,20 +620,23 @@ class Playbook:
         return self.store.change_state(a, "released", note, released_at=stamp(found.seen_at or found.at), release_path="outside")
 
     def settle(self, a: dict, attempts: int) -> bool:
-        """결과를 모르는 조치를 읽어서 확정한다. 상태가 바뀌었으면 True."""
-        state, change = a["state"], self.store.change_state
-        if state == "planned":
-            why = "요청 전에 꺼짐"
+        """결과를 모르는 조치를 읽어서 확정한다. 요청을 다시 보내지 않는다. 상태가 바뀌었으면 True."""
+        if a["state"] == "planned":
+            why = a["error"] or "요청 전에 꺼짐"
             note = action_notice(a, "failed", "block", f"[실패] {{}} 하지 못했습니다. {why}")
-            return change(a, "failed", note, error=why)
+            return self.store.change_state(a, "failed", note, error=why)
+        return self._conclude(a, self._read(a, attempts))
 
-        doing = a["doing"] if state == "unknown" else "release" if state == "releasing" else "block"
-        want = "present" if doing == "block" else "absent"
+    def _read(self, a: dict, attempts: int) -> Result:
+        """하던 일이 됐는지 읽는다."""
+        want = "present" if _doing(a) == "block" else "absent"
         if module := self._module(a):
-            found = verify(module, a["target_value"], a["rule_number"], want, attempts, self.policy.verify_interval_s)
-        else:
-            found = Result("unreadable", error="관찰 모드라 확인하지 않음" if self.policy.covers(a) else OTHER_ACL)
+            return verify(module, a["target_value"], a["rule_number"], want, attempts, self.policy.verify_interval_s)
+        return Result("unreadable", error="관찰 모드라 확인하지 않음" if self.policy.covers(a) else OTHER_ACL)
 
+    def _conclude(self, a: dict, found: Result) -> bool:
+        """읽은 답으로 확정한다. 상태가 바뀌었으면 True."""
+        state, doing, change = a["state"], _doing(a), self.store.change_state
         if state == "releasing":
             # 풀었다는 답을 받았으면 release_accepted_at에 있다. 없으면 답을 모르는 것이다
             return self.store.close_release(a, Result("no_answer"), found)
@@ -550,7 +673,9 @@ class Playbook:
         if state == "unknown":
             return False
         error = found.error or "다시 읽었으나 걸려 있지 않음"
-        return change(a, "unknown", unsure_notice(a, "block", error), doing="block", error=error)
+        # 다시 요청한 것이면 결과 불명은 이미 알렸다
+        note = None if a["doing"] == "block" else unsure_notice(a, "block", error)
+        return change(a, "unknown", note, doing="block", error=error)
 
     def _active_notice(self, a: dict, found: Result) -> dict:
         text = "[조치됨] {} 확인했습니다."
