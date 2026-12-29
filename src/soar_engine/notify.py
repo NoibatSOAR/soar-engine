@@ -16,6 +16,7 @@ log = logging.getLogger("soar_engine.notify")
 
 RETRY_S = 10.0  # 보내지 못했을 때 쉬는 시간. 메신저가 횟수를 세는 창과 같다
 MAX_TEXT = 1000  # 메신저가 받는 글자 수
+TARGETS = 10  # 상한을 넘은 대상을 묶어 보낼 때 글에 적는 이름의 수
 ONCE_MAX = 20  # --once에서 한꺼번에 보내는 수. 메신저의 한도와 같다
 
 
@@ -69,14 +70,26 @@ class Notifier:
 
 
 def text_of(rows: list[dict]) -> str:
-    """관제 방에 올릴 글. 여럿이면 마지막 것에 건수와 시각을 붙인다. 같은 줄에서는 늘 같은 글이 나와야 한다."""
-    more = ""
+    """관제 방에 올릴 글. 늦게 나가도 언제 일인지 알 수 있게 알림이 생긴 시각을 붙이고, 여럿이면 건수도 붙인다.
+
+    같은 줄에서는 늘 같은 글이 나와야 한다. 다시 보낼 때 글이 다르면 메신저가 거절하므로 지금 시각은 쓰지 않는다.
+    """
+    first, last = (_when(r["created_at"]) for r in (rows[0], rows[-1]))
+    more = f"\n알림이 생긴 시각 {last}"
     if len(rows) > 1:
-        first, last = (r["created_at"][11:19] for r in (rows[0], rows[-1]))
         more = f"\n이유가 같은 알림 {len(rows)}건을 묶음({first}~{last}). 위는 마지막 것"
+        targets = list(dict.fromkeys(r["target_value"] for r in reversed(rows) if r["target_value"]))
+        if rows[0]["reason"] == "limit" and len(targets) > 1:  # 조치하지 않은 대상이라 사람이 봐야 한다
+            names = ", ".join(targets[:TARGETS]) + (" 등" if len(targets) > TARGETS else "")
+            more += f"\n조치하지 않은 대상 {len(targets)}개: {names}"
     body = rows[-1]["body"]
     room = MAX_TEXT - len(more)
     return (body if len(body) <= room else body[: room - 1] + "…") + more
+
+
+def _when(at: str) -> str:
+    """DB의 시각을 12/29 09:16:40처럼 적는다."""
+    return f"{at[5:7]}/{at[8:10]} {at[11:19]}"
 
 
 def _started_notice(stale: int) -> dict:

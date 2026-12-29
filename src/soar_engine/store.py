@@ -46,9 +46,10 @@ _OPEN_SQL = ", ".join(f"'{s}'" for s in OPEN)
 
 UNSENT = "sent_at IS NULL AND skipped IS NULL"
 # 한 번에 묶어 보내는 알림의 이름. 묶지 않는 알림은 저마다 다르다. 반드시 알려야 하는 셋은 대상이 비어 있을 수 있어
-# 이유가 같으면 묶고, 나머지는 대상과 이유가 모두 같아야 묶는다
+# 이유가 같으면 묶는다. 상한은 넘은 대상이 수백일 수 있어 IP끼리, 계정끼리 묶는다. 나머지는 대상과 이유가 모두 같아야 묶는다
 BUNDLE = (
     "CASE WHEN bundle = 0 THEN 'n ' || notice_id WHEN reason IN ('problem', 'error', 'bad_file') THEN reason"
+    " WHEN reason = 'limit' THEN 'limit ' || coalesce(target_type, '')"
     " ELSE reason || ' ' || coalesce(target_type, '') || ' ' || coalesce(target_value, '') END"
 )
 

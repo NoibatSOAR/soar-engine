@@ -37,7 +37,8 @@ class Room:
 
     @property
     def texts(self):
-        return list(self.posts.values())
+        """올라간 글. 한 건짜리에 붙는 시각은 뺀다."""
+        return [re.sub(r"\n알림이 생긴 시각 ../.. ..:..:..\Z", "", t) for t in self.posts.values()]
 
 
 class NotifyBase(Base):
@@ -95,7 +96,7 @@ class NotifyTest(NotifyBase):
         self.assertEqual(self.notifier.drain(), 0)
         self.later(seconds=2)
         self.assertEqual(self.notifier.drain(), 1)
-        self.assertRegex(self.room.texts[1], r"\A넷\n이유가 같은 알림 3건을 묶음\(..:..:..~..:..:..\)")
+        self.assertRegex(self.room.texts[1], r"\A넷\n이유가 같은 알림 3건을 묶음\(../.. ..:..:..~../.. ..:..:..\)")
         self.later(minutes=6)
         self.assertEqual(self.notifier.drain(), 0)  # 새로 온 것이 없으면 보내지 않는다
         self.assertEqual({n["message_id"] for n in self.rows("notices", where="notice_id > 1")}, {2})
@@ -107,11 +108,33 @@ class NotifyTest(NotifyBase):
     def test_bundles_by_target_and_reason(self):
         self.notice("가")
         self.notice("다른 대상", target="user2")
-        self.notice("다른 이유", reason="limit")
+        self.notice("다른 이유", reason="still_after")
         self.notice("같음")
         self.assertEqual(self.notifier.drain(), 3)
         self.assertEqual(len(self.room.texts), 3)
         self.assertIn("2건", self.room.texts[0])
+
+    def test_late_notice_tells_when_it_was_made(self):
+        self.notice("[조치됨] user1", bundle=0, at=datetime(2026, 12, 29, 9, 16, 40, tzinfo=KST))
+        self.notifier.step()
+        self.assertEqual(list(self.room.posts.values()), ["[조치됨] user1\n알림이 생긴 시각 12/29 09:16:40"])
+
+    def test_limit_is_one_message_for_many_targets(self):
+        for i in range(300):
+            self.notice(f"상한 {i}", reason="limit", target=f"user{i}")
+        self.notice("상한 299", reason="limit", target="user299")
+        self.assertEqual(self.notifier.drain(), 1)
+        self.assertIn("알림 301건을 묶음", self.room.texts[0])
+        self.assertIn("조치하지 않은 대상 300개: user299, user298,", self.room.texts[0])
+        self.assertTrue(self.room.texts[0].endswith("user290 등"))
+        self.assertLess(len(self.room.texts[0]), MAX_TEXT)
+
+    def test_limit_of_ip_and_account_are_apart(self):
+        self.notice("계정", reason="limit")
+        self.store.add_notice({"created_at": stamp(), "reason": "limit", "target_type": "ip",
+                               "target_value": "8.8.8.8", "body": "주소", "bundle": 1})  # fmt: skip
+        self.assertEqual(self.notifier.drain(), 2)
+        self.assertEqual(self.room.texts, ["계정", "주소"])
 
     def test_must_tell_reasons_bundle_without_target(self):
         for reason in ("problem", "error", "bad_file"):
@@ -182,7 +205,9 @@ class NotifyTest(NotifyBase):
     def test_long_text_keeps_the_count(self):
         self.notice("가" * (MAX_TEXT + 1), bundle=0)
         self.notifier.step()
-        self.assertEqual((len(self.room.texts[0]), self.room.texts[0][-1]), (MAX_TEXT, "…"))
+        text = list(self.room.posts.values())[0]
+        self.assertEqual(len(text), MAX_TEXT)
+        self.assertRegex(text, r"가…\n알림이 생긴 시각 ../.. ..:..:..\Z")
         self.notice("나" * MAX_TEXT)
         self.notice("나" * MAX_TEXT)
         self.notifier.step()
