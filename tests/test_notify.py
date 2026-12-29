@@ -10,9 +10,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from soar_engine import engine
+from soar_engine import engine, notify
 from soar_engine.msgacct import Posted
-from soar_engine.notify import IN_A_ROW, MAX_TEXT, ONCE_MAX, Notifier
+from soar_engine.notify import BROKEN_MAX, IN_A_ROW, MAX_TEXT, ONCE_MAX, Notifier
 from soar_engine.store import KST, NO_SENDER, NOTICE_ADDED, OBSERVING, Store, stamp
 from tests.test_playbook import Base
 from tests.test_policy import EXAMPLE, RESPOND
@@ -29,6 +29,8 @@ class Room:
     def post(self, alert_id, text):
         self.asked.append((alert_id, text))
         answer = self.fail.pop(0) if self.fail else None
+        if isinstance(answer, Exception):
+            raise answer
         if answer and answer != "lost":
             return answer
         if alert_id in self.posts and self.posts[alert_id] != text:
@@ -47,7 +49,10 @@ class AtOnce(Executor):
 
     def submit(self, fn, /, *args, **more):
         done = Future()
-        done.set_result(fn(*args, **more))
+        try:
+            done.set_result(fn(*args, **more))
+        except Exception as e:
+            done.set_exception(e)
         return done
 
 
@@ -329,6 +334,58 @@ class NotifyTest(NotifyBase):
         self.notice("가")
         self.assertFalse(self.notifier.step(lambda: True))
         self.assertEqual(self.room.asked, [])
+
+
+class BrokenTest(NotifyBase):
+    """약속과 달리 예외가 날 때. 예외의 글에는 계정 ID 같은 것이 있을 수 있어 종류와 위치만 남긴다."""
+
+    SECRET = "arn:aws:iam::111122223333:user/engine"
+
+    def turns(self, n):
+        for _ in range(n):
+            self.notifier.step()
+            self.notifier._wait_until = 0
+
+    def test_notice_that_keeps_breaking_is_passed_over(self):
+        self.notice("고장", target="user1")
+        self.notice("다음", target="user2")
+        for where, broken in (("보내기", None), ("글 만들기", ValueError(self.SECRET))):
+            with self.subTest(where=where), self.assertLogs("soar_engine.notify", "ERROR") as logs:
+                if broken:
+                    self.notice("고장 2", target="user3")
+                    self.notice("다음 2", target="user4")
+                    real = notify.text_of
+                    fake = lambda rows: real(rows) if "다음" in rows[0]["body"] else (_ for _ in ()).throw(broken)
+                    with mock.patch.object(notify, "text_of", fake):
+                        self.turns(BROKEN_MAX + 1)
+                else:
+                    self.room.fail = [RuntimeError(self.SECRET)] * BROKEN_MAX
+                    self.turns(BROKEN_MAX + 1)
+                self.assertNotIn(self.SECRET, "\n".join(logs.output))
+        self.assertEqual(self.room.texts, ["다음", "다음 2"])
+        skipped = [n["skipped"] for n in self.rows("notices", where="body LIKE '고장%'")]
+        self.assertRegex(skipped[0], r"^오류 3번: RuntimeError \(\w+\.py:\d+\)$")
+        self.assertRegex(skipped[1], r"^오류 3번: ValueError \(\w+\.py:\d+\)$")
+
+    def test_breaking_now_and_then_is_not_passed_over(self):
+        self.notice("알림")
+        self.room.fail = [RuntimeError(), RuntimeError(), Posted(error="503 busy"), RuntimeError(), RuntimeError()]
+        with self.assertLogs("soar_engine.notify", "ERROR"):
+            self.turns(6)
+        self.assertEqual((self.room.texts, self.rows("notices")[0]["skipped"]), (["알림"], None))
+
+    def test_no_thread_is_not_the_fault_of_a_notice(self):
+        """스레드를 만들지 못하면 몇 번이든 기다렸다 다시 하고, 풀리면 한 번만 보낸다."""
+        self.notice("알림")
+        self.notifier._pool = ThreadPoolExecutor(1)
+        with mock.patch("threading.Thread.start", side_effect=RuntimeError("can't start new thread")):
+            with self.assertLogs("soar_engine.notify", "ERROR"):
+                self.turns(BROKEN_MAX * 3)
+        self.assertEqual(self.room.asked, [])
+        self.notifier.step()
+        self.notifier.finish()
+        self.assertEqual((self.room.texts, len(self.room.asked)), (["알림"], 1))
+        self.assertIsNotNone(self.rows("notices")[0]["sent_at"])
 
 
 class StartTest(NotifyBase):

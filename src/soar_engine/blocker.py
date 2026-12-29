@@ -60,14 +60,20 @@ def call(function: Callable[..., Result], *args: object, broken: str) -> Result:
         return function(*args)
     except Exception as e:
         name = type(e).__name__
-        log.error("차단 모듈에서 예외가 남: %s (%s)", name, _where(e))
+        log.error("차단 모듈에서 예외가 남: %s (%s)", name, where(e))
         return Result(broken, error=name)
 
 
-def _where(e: Exception) -> str:
-    """예외가 난 모듈의 파일 이름과 줄 번호. 모듈이 부른 라이브러리 안에서 났으면 그것을 부른 줄이다."""
+def where(e: BaseException) -> str:
+    """예외가 난 곳의 파일 이름과 줄 번호. 라이브러리 안에서 났으면 그것을 부른 엔진의 줄이다.
+
+    예외의 글에는 계정 ID 같은 것이 들어 있을 수 있어, 예상 밖의 예외는 종류와 이것만 남긴다.
+    """
     frames = traceback.extract_tb(e.__traceback__)
-    mine = [f for f in frames[1:] if f.filename == frames[1].filename] or frames
+    if not frames:
+        return "위치 모름"
+    ours = [f for f in frames[1:] if Path(f.filename).parent == Path(__file__).parent]
+    mine = ours or [f for f in frames[1:] if f.filename == frames[1].filename] or frames
     return f"{Path(mine[-1].filename).name}:{mine[-1].lineno}"
 
 

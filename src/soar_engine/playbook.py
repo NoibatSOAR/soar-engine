@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
-from soar_engine.blocker import BlockModule, Result, call, verify
+from soar_engine.blocker import BlockModule, Result, call, verify, where
 from soar_engine.msgacct import NAME
 from soar_engine.policy import NO_ACCOUNT_RULE, Policy
 from soar_engine.store import (
@@ -262,6 +262,7 @@ class Playbook:
         self.modules = (modules or {}) if policy.mode == "respond" else {}
         self.run = store.start_run("첫 실행", only_first=True)
         self._not_before: dict[int, float] = {}  # 조치 번호마다 다시 볼 때(time.monotonic). 껐다 켜면 처음부터 센다
+        self._broken: dict[int, float] = {}  # recover가 예외를 낸 조치를 다시 볼 때
 
     def step(self, stopping: Callable[[], bool] = lambda: False) -> Counter:
         """아직 판단하지 않은 경보를 저장한 순서대로 모두 판단한다. DB 오류는 그대로 올린다."""
@@ -287,8 +288,9 @@ class Playbook:
             if _is_db_down(e):
                 raise
             # 여기서 꺼지면 다시 켜질 때마다 같은 경보에서 꺼져 뒤의 경보가 모두 막힌다
-            log.exception("판단하다가 오류: 경보 %s", event["alert_id"])
-            v = Verdict("notify", "error", f"{type(e).__name__}: {e}"[:200])
+            why = f"{type(e).__name__}, {where(e)}"
+            log.error("판단하다가 오류: 경보 %s (%s)", event["alert_id"], why)
+            v = Verdict("notify", "error", why)
             if self.store.is_decided(event["alert_id"]):  # 조치하던 중이었다. 조치는 다음에 읽어서 확정한다
                 self.store.add_notice(self._notice(event, v, now))
                 return v.outcome, v.reason
@@ -395,8 +397,25 @@ class Playbook:
                     continue
                 if not _overdue(a):
                     continue
+            if time.monotonic() < self._broken.get(a["action_id"], 0):
+                continue
             log.warning("끝나지 않은 조치를 확인함: A-%d, %s", a["action_id"], a["state"])
-            self.settle(a, self.policy.verify_attempts)
+            try:
+                self.settle(a, self.policy.verify_attempts)
+                self._broken.pop(a["action_id"], None)
+            except Exception as e:
+                self._broken[a["action_id"]] = time.monotonic() + AGAIN_S
+                self._broke(a, e)
+
+    def _broke(self, a: dict, e: Exception) -> None:
+        """조치 하나를 다루다가 예외가 났다. 알리고 넘어가 다른 조치와 판단이 멈추지 않게 한다. DB 오류는 그대로 올린다."""
+        if _is_db_down(e):
+            raise e
+        why = f"{type(e).__name__}, {where(e)}"
+        log.error("조치를 다루다가 오류: A-%d (%s)", a["action_id"], why)
+        doing = "release" if a["state"] in ("active", "releasing") else "block"
+        text = f"[오류] {{}} 다루다가 오류가 났습니다({why}). {AGAIN_S:.0f}초마다 다시 합니다."
+        self.store.add_notice(action_notice(a, "error", doing, text), once=True)
 
     def upkeep(self) -> None:
         """시간이 된 IP 차단을 풀고, 결과 불명인 조치를 다시 읽는다. 같은 조치는 1분에 한 번만 다룬다.
@@ -419,6 +438,8 @@ class Playbook:
                     self._release_expired(due)
                 else:
                     self.settle(due, 1)
+            except Exception as e:
+                self._broke(due, e)
             finally:
                 waiting[due["action_id"]] = time.monotonic() + AGAIN_S
 

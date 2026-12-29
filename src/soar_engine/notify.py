@@ -11,6 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
 
+from soar_engine.blocker import where
 from soar_engine.msgacct import MessengerAccounts
 from soar_engine.store import KST, Store, stamp
 
@@ -20,6 +21,7 @@ RETRY_S = 10.0  # 보내지 못했을 때 쉬는 시간. 메신저가 횟수를 
 MAX_TEXT = 1000  # 메신저가 받는 글자 수
 TARGETS = 10  # 상한을 넘은 대상을 묶어 보낼 때 글에 적는 이름의 수
 IN_A_ROW = 9  # 조치 결과를 이만큼 이어서 보냈으면 묶는 알림도 하나 보낸다. 조치 결과가 끊이지 않아도 밀려나지 않게 한다
+BROKEN_MAX = 3  # 같은 알림에서 예외가 이만큼 이어서 나면 넘어간다. 두면 뒤의 알림이 모두 막힌다
 ONCE_MAX = 20  # --once에서 한꺼번에 보내는 수. 메신저의 한도와 같다
 
 
@@ -33,6 +35,7 @@ class Notifier:
         self._wait_until = 0.0
         self._failing = False
         self._in_a_row = 0
+        self._broken = ("", 0)  # 예외를 낸 알림의 이름과 이어서 낸 횟수
 
     def step(self, stopping: Callable[[], bool] = lambda: False, judged: bool = True) -> bool:
         """앞에 보낸 것의 답이 왔으면 적고 다음 하나를 보낸다. 올라간 것을 적었으면 True. DB 오류는 그대로 올린다.
@@ -67,16 +70,31 @@ class Notifier:
             return
         now = datetime.now(KST)
         rows = self.store.next_notices(stamp(now - self.window), stamp(now), self._in_a_row >= IN_A_ROW)
-        if rows:
-            name = rows[0]["sent_as"]
-            self._asked = name, rows[0]["bundle"], self._pool.submit(self.api.post, name, text_of(rows))
+        if not rows:
+            return
+        name = rows[0]["sent_as"]
+        try:
+            text = text_of(rows)
+        except Exception as e:
+            self._broke(name, e)
+            return
+        try:
+            self._asked = name, rows[0]["bundle"], self._pool.submit(self.api.post, name, text)
+        except Exception as e:  # 스레드를 만들지 못했다. 이 알림의 탓이 아니므로 횟수를 세지 않는다
+            # 맡긴 일이 남아 있어, 그대로 쓰면 스레드가 생겼을 때 밀린 것이 한꺼번에 나간다
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = ThreadPoolExecutor(1, "notice")
+            self._later(f"{type(e).__name__} ({where(e)})")
 
     def _collect(self, wait: bool = False) -> bool:
         """답이 왔으면 적는다. 올라갔으면 True. 적다가 DB 오류가 나면 다음에 같은 이름과 글로 다시 보낸다."""
         if not self._asked or not (wait or self._asked[2].done()):
             return False
         (name, bundle, future), self._asked = self._asked, None
-        answer = future.result()
+        if e := future.exception():
+            self._broke(name, e)
+            return False
+        answer, self._broken = future.result(), ("", 0)
         if answer.message_id is not None:
             self.store.close_notices(name, answer.message_id)
             self._in_a_row = 0 if bundle else self._in_a_row + 1
@@ -88,10 +106,22 @@ class Notifier:
             log.error("메신저가 받지 않는 알림이라 보내지 않음: %s (%s)", name, answer.error)
             self.store.close_notices(name, skipped=answer.error)
             return False
-        if not self._failing:
-            log.error("알림을 보내지 못함. %.0f초마다 다시 함: %s", RETRY_S, answer.error)
-        self._failing, self._wait_until = True, time.monotonic() + RETRY_S
+        self._later(answer.error)
         return False
+
+    def _later(self, why: str) -> None:
+        if not self._failing:
+            log.error("알림을 보내지 못함. %.0f초마다 다시 함: %s", RETRY_S, why)
+        self._failing, self._wait_until = True, time.monotonic() + RETRY_S
+
+    def _broke(self, name: str, e: BaseException) -> None:
+        """글을 만들거나 보내다가 예외가 났다. 다시 해 보고, 같은 알림에서 이어지면 이유를 적고 넘어간다."""
+        why, count = f"{type(e).__name__} ({where(e)})", self._broken[1] + 1 if self._broken[0] == name else 1
+        self._broken = name, count
+        self._later(why)
+        if count >= BROKEN_MAX:
+            log.error("오류가 %d번 이어져 보내지 않음: %s (%s)", count, name, why)
+            self.store.close_notices(name, skipped=f"오류 {count}번: {why}")
 
 
 def text_of(rows: list[dict]) -> str:

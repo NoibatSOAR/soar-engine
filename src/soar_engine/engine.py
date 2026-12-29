@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 from soar_engine import msgacct, policy
-from soar_engine.blocker import BlockModule
+from soar_engine.blocker import BlockModule, where
 from soar_engine.ingest import Ingestor
 from soar_engine.notify import Notifier
 from soar_engine.playbook import Playbook
@@ -53,6 +53,10 @@ def run(ingestor: Ingestor, playbook: Playbook | None, stop: Stop, notifier: Not
             except (sqlite3.Error, OSError) as e:
                 # 저장하지 못한 파일은 inbox에, 판단하지 못한 경보와 보내지 못한 알림은 DB에 있으므로 기다렸다가 다시 한다
                 log.error("저장하지 못함. %.0f초 뒤 다시 함: %s: %s", RETRY_S, type(e).__name__, e)
+                wait = RETRY_S
+            except Exception as e:
+                # 하나가 고장 나도 나머지는 계속한다. 여기서 꺼지면 다시 켜질 때마다 같은 곳에서 또 꺼진다
+                log.error("예상 밖의 오류. %.0f초 뒤 다시 함: %s (%s)", RETRY_S, type(e).__name__, where(e))
                 wait = RETRY_S
         stop.wait(wait)
     if notifier:
@@ -160,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except (sqlite3.Error, OSError) as e:
         log.error("저장하지 못함: %s: %s", type(e).__name__, e)
+        return 1
+    except Exception as e:
+        log.error("예상 밖의 오류로 끝남: %s (%s)", type(e).__name__, where(e))
         return 1
     finally:
         store.close()

@@ -1,5 +1,6 @@
 """켤 때 하는 일. 막아 둔 IP가 남아 있는데 설정이 바뀐 경우를 본다."""
 
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
@@ -11,6 +12,39 @@ from soar_engine.store import Store, stamp
 
 EXAMPLE = Path(__file__).parents[1] / "policy.example.toml"
 ACL = {"acl_id": "acl-0123456789abcdef0", "region": "ap-northeast-2"}
+
+
+class RunTest(unittest.TestCase):
+    """수집, 판단, 알림 가운데 하나가 고장 나도 나머지는 계속한다."""
+
+    def test_one_broken_part_does_not_stop_the_rest(self):
+        secret = "arn:aws:iam::111122223333:user/engine"
+        for broken in range(3):
+            for error in (RuntimeError(secret), sqlite3.OperationalError("locked"), OSError("x")):
+                with self.subTest(part=broken, error=error):
+                    stop, waits = engine.Stop(), []
+                    parts = [mock.Mock(), mock.Mock(), mock.Mock()]
+                    calls = [parts[0].poll, parts[1].step, parts[2].step]
+                    calls[broken].side_effect = error
+
+                    def wait(seconds, stop=stop, waits=waits):
+                        waits.append(seconds)
+                        stop.requested = len(waits) == 3
+
+                    with mock.patch.object(stop, "wait", wait), self.assertLogs("soar_engine", "ERROR") as logs:
+                        engine.run(parts[0], parts[1], stop, parts[2])
+                    self.assertEqual([c.call_count for c in calls], [3, 3, 3])
+                    self.assertEqual(waits, [engine.RETRY_S] * 3)
+                    parts[2].finish.assert_called_once()
+                    self.assertNotIn(secret, "\n".join(logs.output))
+                    if type(error) is RuntimeError:
+                        self.assertRegex(logs.output[0], r"RuntimeError \(\w+\.py:\d+\)$")
+
+    def test_ctrl_c_still_stops(self):
+        ingestor = mock.Mock()
+        ingestor.poll.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            engine.run(ingestor, None, engine.Stop())
 
 
 class LeftTest(unittest.TestCase):

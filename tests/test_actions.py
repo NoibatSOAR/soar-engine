@@ -435,6 +435,76 @@ class UpkeepTest(ActBase):
         self.assertEqual((self.log, self.action()["state"]), ([], "unknown"))
 
 
+class BrokenTest(ActBase):
+    """조치 하나를 다루다가 예상 밖의 예외가 나도 다른 조치와 판단은 계속한다."""
+
+    SECRET = "arn:aws:iam::111122223333:user/engine"
+
+    def break_first(self, name):
+        real = getattr(self.book, name)
+
+        def broken(a, *more):
+            if a["action_id"] == 1:
+                self.log.append("broken")
+                raise RuntimeError(self.SECRET)
+            return real(a, *more)
+
+        return mock.patch.object(self.book, name, broken)
+
+    def check_told(self, logs):
+        told = self.rows("notices", where="reason = 'error'")
+        self.assertEqual(len(told), 1)  # 되풀이해도 한 번만 알린다
+        self.assertRegex(told[0]["body"], r"^\[오류\] 8\.8\.8\.8 차단.* 다루다가 오류가 났습니다\(RuntimeError, \w+\.py:\d+\)")
+        self.assertNotIn(self.SECRET, "\n".join(logs.output) + "\n".join(self.store.db.iterdump()))
+
+    def test_release_that_breaks_does_not_hold_the_others(self):
+        at = datetime.now(KST) - timedelta(minutes=20)
+        for n, target in ((10, IP), (11, IP2)):
+            self.put_action("active", target, at=at, rule_number=n, accepted_at=stamp(at))
+            self.ip.on[target] = n
+        with self.break_first("_release_expired"), self.assertLogs("soar_engine.playbook", "ERROR") as logs:
+            for _ in range(3):
+                self.book.step()
+            self.pass_time(60)
+            self.book.step()
+        self.assertEqual((self.ip.on, self.log.count("broken")), ({IP: 10}, 2))
+        self.check_told(logs)
+
+    def test_recovery_that_breaks_does_not_hold_judging(self):
+        self.put_action("requested", IP, rule_number=10)
+        self.put_action("requested", IP2, rule_number=11)
+        self.ip.on = {IP: 10, IP2: 11}
+        self.add("999999", None, datetime.now(KST))
+        with self.break_first("settle"), self.assertLogs("soar_engine.playbook", "WARNING") as logs:
+            self.assertEqual(self.book.step(), {("notify", "unknown_rule"): 1})
+            self.book.step()
+            self.assertEqual(self.log.count("broken"), 1)  # 0.5초마다 되풀이하지 않는다
+            self.pass_time(60)
+            self.book.step()
+        self.assertEqual([a["state"] for a in self.rows("actions")], ["requested", "active"])
+        self.assertEqual(self.log.count("broken"), 2)
+        self.check_told(logs)
+        self.book.step()
+        self.assertEqual(self.log.count("broken"), 2)
+        self.pass_time(60)
+        self.book.step()
+        self.assertEqual(self.action()["state"], "active")
+
+    def test_db_error_is_not_swallowed(self):
+        """DB에 닿지 못한 것은 조치의 탓이 아니다. 엔진의 반복이 쉬었다가 다시 한다."""
+        self.put_action("requested", IP, rule_number=10)
+        with mock.patch.object(self.book, "settle", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError), self.assertLogs("soar_engine.playbook", "WARNING"):
+                self.book.step()
+
+    def test_judging_error_keeps_only_kind_and_place(self):
+        with mock.patch.object(playbook, "judge", side_effect=RuntimeError(self.SECRET)):
+            with self.assertLogs("soar_engine.playbook", "ERROR") as logs:
+                self.assertEqual(self.suspend(), ("notify", "error"))
+        self.assertRegex(self.last("notices")["body"], r"판단하다가 오류 \(RuntimeError, playbook\.py:\d+\)")
+        self.assertNotIn(self.SECRET, "\n".join(logs.output) + "\n".join(self.store.db.iterdump()))
+
+
 class ExpireTest(ActBase):
     """막아 둔 IP를 시간이 되면 엔진이 푼다. 계정은 풀지 않는다."""
 
