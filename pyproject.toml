@@ -7,7 +7,7 @@ name = "soar-engine"
 version = "0.1.0"
 description = "Wazuh 경보를 받아 정해 둔 절차에 따라 대응하는 엔진"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["boto3>=1.34"]
 
 [project.scripts]
 soar-engine = "soar_engine.engine:main"

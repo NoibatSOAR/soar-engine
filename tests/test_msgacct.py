@@ -180,14 +180,16 @@ class ConnectTest(unittest.TestCase):
             for old, new in RESPOND.items():
                 text = text.replace(old, new)
             path.write_text(text, encoding="utf-8")
-            with mock.patch.dict(os.environ, {engine.TOKEN_ENV: token}), self.assertLogs("soar_engine", "ERROR") as log:
+            no_aws = mock.patch("boto3.Session.get_credentials", return_value=None)  # PC에 있는 자격증명을 쓰지 않는다
+            env = mock.patch.dict(os.environ, {engine.TOKEN_ENV: token})
+            with env, no_aws, self.assertLogs("soar_engine", "ERROR") as log:
                 self.assertEqual(engine.main(["--policy", str(path), "--check"]), 2)
         for part in parts:
             self.assertIn(part, "\n".join(log.output))
         self.assertNotIn("secret", "\n".join(log.output))
 
     def test_missing(self):
-        self.check("", "토큰이 비었거나", "IP 차단 모듈")
+        self.check("", "토큰이 비었거나", "IP 차단 모듈", "AWS 자격증명을 찾지 못함")
         self.check("bad secret\n", "토큰이 비었거나")
         self.check("secret", "server.pem")
 
