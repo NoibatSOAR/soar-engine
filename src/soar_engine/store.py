@@ -163,6 +163,14 @@ CREATE TABLE IF NOT EXISTS notices (
     skipped      TEXT                                 -- 보내지 않기로 한 이유
 )
 """,
+)
+
+# 알림 보내기보다 먼저 만들어진 DB의 notices에 없는 칸
+NOTICE_ADDED = {"sent_as": "TEXT", "message_id": "INTEGER", "skipped": "TEXT"}
+NO_SENDER = "알림을 보내는 기능이 없던 때"
+
+# 위의 칸을 쓰므로 칸을 더한 다음에 만든다
+NOTICE_INDEXES = (
     f"CREATE INDEX IF NOT EXISTS unsent_notices ON notices (notice_id) WHERE {UNSENT}",
     f"CREATE INDEX IF NOT EXISTS notice_bundles ON notices ({BUNDLE}, sent_at)",
 )
@@ -211,7 +219,28 @@ class Store:
         with self.db:
             for sql in SCHEMA:
                 self.db.execute(sql)
+        self._add_notice_columns()
+        with self.db:
+            for sql in NOTICE_INDEXES:
+                self.db.execute(sql)
         self._judged = 0  # 여기까지는 모두 판단했다. 다시 훑지 않으려고 둔다
+
+    def _add_notice_columns(self) -> None:
+        """앞선 엔진이 만든 notices에 없는 칸을 더한다. 그때 쌓인 알림은 한꺼번에 나가지 않게 닫아 둔다."""
+
+        def missing() -> list[str]:
+            have = {r[1] for r in self.db.execute("PRAGMA table_info(notices)")}
+            return [c for c in NOTICE_ADDED if c not in have]
+
+        if not missing():
+            return
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = missing()  # 기다리는 사이에 noibatctl이 먼저 더했을 수 있다
+            for c in columns:
+                self.db.execute(f"ALTER TABLE notices ADD COLUMN {c} {NOTICE_ADDED[c]}")
+            if columns:
+                self.db.execute(f"UPDATE notices SET skipped = ? WHERE {UNSENT}", (NO_SENDER,))
 
     def close(self) -> None:
         self.db.close()

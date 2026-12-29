@@ -1,8 +1,10 @@
 """관제 방 알림 보내기. 메신저는 받은 것을 기억하는 가짜다. 같은 이름의 알림이 다시 오면 실제 메신저처럼 앞의 번호를 준다."""
 
 import re
+import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -10,7 +12,7 @@ from unittest import mock
 from soar_engine import engine
 from soar_engine.msgacct import Posted
 from soar_engine.notify import MAX_TEXT, ONCE_MAX, Notifier
-from soar_engine.store import KST, Store, stamp
+from soar_engine.store import KST, NO_SENDER, NOTICE_ADDED, Store, stamp
 from tests.test_playbook import Base
 from tests.test_policy import EXAMPLE, RESPOND
 
@@ -258,6 +260,53 @@ class StartTest(NotifyBase):
                 with mock.patch.object(engine.Stop, "wait", engine.Stop.request), mock.patch.object(engine.signal, "signal"):
                     self.assertEqual(engine.main(args), 0)
             self.assertEqual(self.room.texts[1:], ["[엔진] 엔진이 켜졌습니다."])
+
+
+class OldDbTest(unittest.TestCase):
+    """알림을 보내는 기능이 없던 엔진이 쓰던 DB."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name, "e.db")
+        store = Store(self.path)
+        store.add_notice({"created_at": stamp(), "reason": "active", "body": "옛 알림", "bundle": 0})
+        store.close()
+        con = sqlite3.connect(self.path)
+        con.execute("DROP INDEX unsent_notices")
+        con.execute("DROP INDEX notice_bundles")
+        for c in NOTICE_ADDED:
+            con.execute(f"ALTER TABLE notices DROP COLUMN {c}")
+        con.commit()
+        con.close()
+
+    def open(self):
+        store = Store(self.path)
+        self.addCleanup(store.close)
+        return store
+
+    def test_missing_columns_are_added_and_old_notices_are_not_sent(self):
+        store, room = self.open(), Room()
+        old = store._row("SELECT * FROM notices")
+        self.assertEqual((old["body"], old["sent_at"], old["skipped"]), ("옛 알림", None, NO_SENDER))
+        store.add_notice({"created_at": stamp(), "reason": "active", "body": "새 알림", "bundle": 0})
+        self.assertEqual(Notifier(store, room, WINDOW).drain(), 1)
+        self.assertEqual(room.texts, ["새 알림"])
+
+    def test_opening_again_changes_nothing(self):
+        self.open().add_notice({"created_at": stamp(), "reason": "active", "body": "새 알림", "bundle": 0})
+        self.assertEqual([n["skipped"] for n in self.open()._rows("SELECT * FROM notices")], [NO_SENDER, None])
+
+    def test_two_programs_open_it_at_once(self):
+        def read(_):
+            store = Store(self.path)
+            try:
+                return store._row("SELECT skipped FROM notices")["skipped"]
+            finally:
+                store.close()
+
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(set(pool.map(read, range(8))), {NO_SENDER})
 
 
 if __name__ == "__main__":
