@@ -28,6 +28,7 @@ STATES = {
     "releasing": "해제 요청함",
     "released": "풀림",
 }
+SEE_STATUS = "실제로 풀렸는지는 잠시 뒤 noibatctl status로 확인해야 함"
 
 
 class Failed(Exception):
@@ -241,7 +242,7 @@ def _release(args: argparse.Namespace) -> None:
         if a["state"] not in ("active", "unknown"):
             raise Failed(f"해제할 수 없는 상태임: {ref} ({STATES[a['state']]})")
         if a["release_accepted_at"]:
-            raise Failed(f"이미 해제가 접수된 조치임: {ref}")
+            raise Failed(f"이미 해제가 접수된 조치임: {ref}. {SEE_STATUS}")
         if not rules.covers(a):
             raise Failed(_elsewhere(a))
         module = connect(rules, {a["target_type"]})[a["target_type"]]
@@ -263,6 +264,9 @@ def _release(args: argparse.Namespace) -> None:
             return
         why = (found or sent).error or after["error"]
         tail = f" ({why})" if why else ""
+        if state == "unknown" and found:  # 요청은 갔다. 실패로 읽으면 이미 풀린 것을 다시 풀려고 한다
+            asked = f"해제를 요청했으나 풀렸는지 확인하지 못함{tail}"
+            raise Failed(f"{STATES[state]}: {ref} {after['target_value']}{rule} — {asked}. {SEE_STATUS}")
         raise Failed(f"풀지 못함: {ref} {after['target_value']} — 현재 상태 {STATES[state]}{tail}")
     finally:
         store.close()
