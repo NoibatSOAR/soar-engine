@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from soar_engine import policy
+from soar_engine import policy, report
 from soar_engine.blocker import call, verify
 from soar_engine.engine import connect
 from soar_engine.playbook import RELEASE_WAIT, Playbook
@@ -317,6 +317,25 @@ def _export(args: argparse.Namespace) -> None:
     print(f"{out}\n경보 {counts[0]}건, 판단 {counts[1]}건, 조치 {counts[2]}건\nSHA-256 {value}")
 
 
+def _report(args: argparse.Namespace) -> None:
+    """내보낸 DB 사본과 수동 증거 파일로 대응 기록 HTML 보고서를 만든다."""
+    data = report.generate(
+        args.source,
+        args.out,
+        run_id=args.run_id,
+        evidence_paths=args.evidence,
+        title=args.title,
+    )
+    bad = sum(1 for item in data.evidence if item.status in ("mismatch", "missing"))
+    tail = f" (무결성 이상 {bad}건)" if bad else ""
+    print(
+        f"{args.out}\n"
+        f"실행 {data.run['run_id']}. {data.run['name']} — "
+        f"판단 {len(data.decisions)}건, 조치 {len(data.actions)}건, "
+        f"알림 {len(data.notices)}건, 증거 {len(data.evidence)}건{tail}"
+    )
+
+
 def print_table(head: tuple, rows: list[tuple]) -> None:
     """칸을 맞춰 적는다. 한글은 화면에서 두 칸이다."""
     lines = [tuple("-" if c is None else str(c) for c in row) for row in (head, *rows)]
@@ -377,6 +396,20 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--to", type=Path, required=True, help="사본을 놓을 폴더. 미리 있어야 한다")
     c.set_defaults(run=_export)
 
+    c = sub.add_parser("report", help="내보낸 DB 사본과 수동 증거로 대응 기록 HTML 보고서를 만든다")
+    c.add_argument("--from", dest="source", type=Path, required=True, help="내보낸 DB 사본. 읽기만 한다")
+    c.add_argument("--out", type=Path, required=True, help="생성할 HTML 파일 경로")
+    c.add_argument("--run", dest="run_id", type=int, help="보고서에 담을 테스트 실행 번호. 생략하면 마지막 실행")
+    c.add_argument(
+        "--evidence",
+        type=Path,
+        action="append",
+        default=[],
+        help="함께 담을 수동 수집 증거(파일, 폴더, .sha256 목록). 여러 번 줄 수 있다",
+    )
+    c.add_argument("--title", help="보고서 제목")
+    c.set_defaults(run=_report)
+
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     try:
@@ -386,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
         for problem in e.problems:
             print(f"정책 파일이 틀림: {problem}", file=sys.stderr)
         return 2
-    except (Failed, sqlite3.Error, OSError) as e:
+    except (Failed, report.ReportError, sqlite3.Error, OSError) as e:
         print(f"끝내지 못함: {e}", file=sys.stderr)
         return 1
 
