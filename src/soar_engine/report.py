@@ -17,12 +17,12 @@ from pathlib import Path
 from soar_engine.store import KST, is_ours, stamp
 
 RULE_NAMES = {
-    "100001": "WAF 공격 탐지 (탐지 전용)",
-    "100002": "WAF 공격 탐지 및 차단",
+    "100001": "웹 방화벽 공격 탐지 (막지 않음)",
+    "100002": "웹 방화벽 공격 탐지 및 차단",
     "100150": "관리자 로그인 반복 실패",
-    "102001": "메신저 미인증 접속",
-    "102002": "메신저 미가입 방 기록 요청",
-    "102003": "메신저 발신자 이름 위조",
+    "102001": "메신저 로그인 없는 접속",
+    "102002": "메신저 구성원 외 방 기록 요청",
+    "102003": "메신저 보낸 사람 이름 위조",
     "102050": "메신저 방 번호 대입",
     "102005": "메신저 관리자 화면 정지 해제",
 }
@@ -58,8 +58,8 @@ TARGET_NAMES = {
     "account": "계정 정지",
 }
 
-IOC_TYPE_NAMES = {
-    "ip": "공인 IP",
+TARGET_TYPE_NAMES = {
+    "ip": "IP 주소",
     "account": "메신저 계정",
 }
 
@@ -79,24 +79,24 @@ MANUAL_PATH_NAMES = {
 REASON_NAMES = {
     "repeat": "반복 조건 충족",
     "rule": "단건 조치 규칙",
-    "below_repeat": "반복 기준 미달",
-    "stale": "기한·실행 이전 경보",
+    "below_repeat": "반복 횟수 미달",
+    "stale": "오래됐거나 실행 전 경보",
     "exempt": "예외 대상",
     "limit": "조치 상한 도달",
-    "already": "이미 조치됨",
-    "still_after": "조치 후 재탐지",
+    "already": "이미 조치함",
+    "still_after": "조치 뒤 재탐지",
     "released_outside": "엔진 밖 해제 확인",
     "screen_release": "화면 정지 해제",
-    "before_release": "해제 이전 경보",
-    "no_login": "미인증 접속",
-    "by_policy": "정책상 알림 전용",
-    "bad_target": "유효하지 않은 대상",
+    "before_release": "풀기 전 경보",
+    "no_login": "로그인 없는 접속",
+    "by_policy": "정책에서 알림만 지정",
+    "bad_target": "잘못된 대상",
     "no_target": "대상 없음",
     "no_request_id": "요청 식별자 없음",
     "no_time": "시각 없음",
-    "unknown_rule": "미등록 룰",
-    "state_unreadable": "상태 확인 불가",
-    "error": "조회·처리 오류",
+    "unknown_rule": "모르는 룰",
+    "state_unreadable": "상태 확인 못 함",
+    "error": "처리 오류",
 }
 
 TIMELINE_NAMES = {
@@ -669,8 +669,8 @@ def render_html(data: ReportData, title: str | None = None) -> str:
         )
     if ev_bad:
         banners.append(
-            f'<div class="banner danger">증거 무결성 확인에서 불일치 또는 파일 누락이 {ev_bad}건 발견되었습니다. '
-            "증거 무결성 탭에서 확인하세요.</div>"
+            f'<div class="banner danger">증거 해시 확인에서 불일치 또는 파일 누락이 {ev_bad}건 발견되었습니다. '
+            "증거 확인 탭에서 확인하세요.</div>"
         )
     if data.undecided_count:
         banners.append(
@@ -714,7 +714,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
     if not reason_rows:
         reason_rows.append("<tr><td colspan='4' class='empty'>판단 기록이 없습니다.</td></tr>")
 
-    # 2. 추출 지표 (IoC) + 값 추출 이상 경보
+    # 2. 탐지 대상 + 값 추출 문제 경보
     ioc_rows = []
     for item in iocs:
         rules_html = " ".join(f"<code>{_e(r)}</code>" for r in sorted(item["rules"])) or "-"
@@ -727,16 +727,16 @@ def render_html(data: ReportData, title: str | None = None) -> str:
             status_cell = f"{_badge(outcome_label, 'muted')}<div class='sub'>{_e(reason_label)}</div>"
         ioc_rows.append(
             "<tr>"
-            f"<td>{_e(IOC_TYPE_NAMES.get(item['target_type'], item['target_type']))}</td>"
+            f"<td>{_e(TARGET_TYPE_NAMES.get(item['target_type'], item['target_type']))}</td>"
             f"<td><code>{_e(item['target_value'])}</code></td>"
             f"<td class='num'>{item['count']}</td>"
             f"<td>{rules_html}</td>"
-            f"<td class='mono'>{_e(_fmt_time(item['first_at']))}<div class='sub'>최종: {_e(_fmt_time(item['last_at']))}</div></td>"
+            f"<td class='mono'>{_e(_fmt_time(item['first_at']))}<div class='sub'>마지막: {_e(_fmt_time(item['last_at']))}</div></td>"
             f"<td>{status_cell}</td>"
             "</tr>"
         )
     if not ioc_rows:
-        ioc_rows.append("<tr><td colspan='6' class='empty'>추출된 대상 지표(IP·계정)가 없습니다.</td></tr>")
+        ioc_rows.append("<tr><td colspan='6' class='empty'>기록된 탐지 대상(IP·계정)이 없습니다.</td></tr>")
 
     problem_decisions = [d for d in data.decisions if d.get("problem")]
     if problem_decisions:
@@ -750,7 +750,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
             for d in problem_decisions
         )
     else:
-        p_rows = "<tr><td colspan='4' class='empty'>값 추출 이상 경보가 없습니다.</td></tr>"
+        p_rows = "<tr><td colspan='4' class='empty'>값 추출에 문제가 난 경보가 없습니다.</td></tr>"
 
     # 3. 차단·정지 조치 내역
     action_rows = []
@@ -770,7 +770,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
         if a["released_at"]:
             path_label = RELEASE_PATH_NAMES.get(a["release_path"] or "", a["release_path"] or "-")
             who = f" · {_e(a['released_by'])}" if a["released_by"] else ""
-            why = f"<div class='sub'>사유: {_e(a['release_reason'])}</div>" if a["release_reason"] else ""
+            why = f"<div class='sub'>이유: {_e(a['release_reason'])}</div>" if a["release_reason"] else ""
             release_cell = f"<span class='mono'>{_e(_fmt_time(a['released_at']))}</span><div class='sub'>{_e(path_label)}{who}</div>{why}"
         else:
             release_cell = "-"
@@ -880,7 +880,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
             "</tr>"
         )
     if not manual_rows:
-        manual_rows.append("<tr><td colspan='7' class='empty'>이 실행에 기록된 분석가 수동 개입 이력이 없습니다.</td></tr>")
+        manual_rows.append("<tr><td colspan='7' class='empty'>이 실행에 기록된 수동 해제 이력이 없습니다.</td></tr>")
 
     # 6. 증거 수집 및 무결성 확인
     ev_rows = []
@@ -1273,11 +1273,11 @@ def render_html(data: ReportData, title: str | None = None) -> str:
       </div>
       <div class="tabs" role="tablist">
         <label class="tab-btn" for="tab-overview">개요</label>
-        <label class="tab-btn" for="tab-ioc">추출 지표 <span class="cnt">{len(iocs)}</span></label>
+        <label class="tab-btn" for="tab-ioc">탐지 대상 <span class="cnt">{len(iocs)}</span></label>
         <label class="tab-btn" for="tab-actions">차단·정지 조치 <span class="cnt">{len(data.actions)}</span></label>
-        <label class="tab-btn" for="tab-timeline">감사 타임라인 <span class="cnt">{len(data.timeline)}</span></label>
-        <label class="tab-btn" for="tab-manual">수동 개입 <span class="cnt">{len(manual_items)}</span></label>
-        <label class="tab-btn" for="tab-evidence">증거 무결성 <span class="cnt">{len(data.evidence)}</span></label>
+        <label class="tab-btn" for="tab-timeline">타임라인 <span class="cnt">{len(data.timeline)}</span></label>
+        <label class="tab-btn" for="tab-manual">수동 해제 <span class="cnt">{len(manual_items)}</span></label>
+        <label class="tab-btn" for="tab-evidence">증거 확인 <span class="cnt">{len(data.evidence)}</span></label>
         <label class="tab-btn tab-all-btn" for="tab-all">전체 보기</label>
       </div>
     </div>
@@ -1327,7 +1327,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
                 <span class="sv">{sent_notices} / {len(data.notices)}<span class="sn">{_e(notice_sub)}</span></span>
               </div>
               <div class="status-row">
-                <span class="sk">증거 무결성</span>
+                <span class="sk">증거 해시</span>
                 <span class="sv">{ev_status_html}</span>
               </div>
             </div>
@@ -1348,10 +1348,10 @@ def render_html(data: ReportData, title: str | None = None) -> str:
             </table>
           </div>
           <div class="table-wrap">
-            <h3>판단 사유 분포</h3>
+            <h3>판단 이유 분포</h3>
             <table>
               <thead>
-                <tr><th>처리</th><th>사유 코드</th><th>설명</th><th class="num">건수</th></tr>
+                <tr><th>처리</th><th>이유 코드</th><th>설명</th><th class="num">건수</th></tr>
               </thead>
               <tbody>{''.join(reason_rows)}</tbody>
             </table>
@@ -1362,19 +1362,19 @@ def render_html(data: ReportData, title: str | None = None) -> str:
 
     <div class="panel panel-ioc">
       <section>
-        <h2>2. 추출 지표 (IoC) 요약</h2>
+        <h2>2. 탐지 대상 요약</h2>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>유형</th><th>대상 지표</th><th class="num">탐지 건수</th><th>관련 룰</th><th>최초 / 최종 탐지 (KST)</th><th>최종 처리 · 조치 상태</th></tr>
+              <tr><th>구분</th><th>대상</th><th class="num">탐지 건수</th><th>관련 룰</th><th>첫 탐지 / 마지막 탐지 (KST)</th><th>처리 · 조치 상태</th></tr>
             </thead>
             <tbody>{''.join(ioc_rows)}</tbody>
           </table>
         </div>
-        <h3>값 추출 이상 경보</h3>
+        <h3>값 추출 문제 경보</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>경보 ID</th><th>룰</th><th>시각 (KST)</th><th>이상 내용</th></tr></thead>
+            <thead><tr><th>경보 ID</th><th>룰</th><th>시각 (KST)</th><th>문제 내용</th></tr></thead>
             <tbody>{p_rows}</tbody>
           </table>
         </div>
@@ -1383,7 +1383,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
 
     <div class="panel panel-actions">
       <section>
-        <h2>3. 격리 · 차단 조치 및 해제 내역</h2>
+        <h2>3. 차단 · 정지 조치 및 해제 내역</h2>
         {mttr_strip}
         <div class="table-wrap">
           <table>
@@ -1401,7 +1401,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
 
     <div class="panel panel-timeline">
       <section>
-        <h2>4. 플레이북 실행 감사 타임라인</h2>
+        <h2>4. 실행 타임라인</h2>
         <div class="table-wrap">
           <table>
             <thead>
@@ -1413,7 +1413,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
       </section>
 
       <section>
-        <h2>관제 방 알림 발송 이력</h2>
+        <h2>관제 방 알림 이력</h2>
         <div class="summary-strip">
           <span>전체 <strong>{len(data.notices)}건</strong></span>
           <span>전송 완료 <strong>{sent_notices}건</strong></span>
@@ -1423,7 +1423,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>생성 시각 (KST)</th><th>사유</th><th>대상</th><th>알림 내용</th><th>전송 상태</th></tr>
+              <tr><th>생성 시각 (KST)</th><th>이유</th><th>대상</th><th>알림 내용</th><th>전송 상태</th></tr>
             </thead>
             <tbody>{''.join(notice_rows)}</tbody>
           </table>
@@ -1433,11 +1433,11 @@ def render_html(data: ReportData, title: str | None = None) -> str:
 
     <div class="panel panel-manual">
       <section>
-        <h2>5. 분석가 수동 개입 이력</h2>
+        <h2>5. 수동 해제 · 외부 변경 이력</h2>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>시각 (KST)</th><th>개입 유형</th><th>조치 ID</th><th>대상</th><th>행위자</th><th>사유</th><th>비고</th></tr>
+              <tr><th>시각 (KST)</th><th>경로</th><th>조치 ID</th><th>대상</th><th>푼 사람</th><th>이유</th><th>비고</th></tr>
             </thead>
             <tbody>{''.join(manual_rows)}</tbody>
           </table>
@@ -1447,7 +1447,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
 
     <div class="panel panel-evidence">
       <section>
-        <h2>6. 증거 수집 및 무결성 확인</h2>
+        <h2>6. 증거 수집 및 해시 확인</h2>
         <div class="summary-strip">
           <span>전체 <strong>{len(data.evidence)}건</strong></span>
           <span>해시 일치 <strong>{ev_verified}건</strong></span>
@@ -1458,7 +1458,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>구분</th><th>파일명 / 경로</th><th class="num">크기</th><th>수정 시각 (KST)</th><th>무결성</th><th>SHA-256</th></tr>
+              <tr><th>구분</th><th>파일명 / 경로</th><th class="num">크기</th><th>수정 시각 (KST)</th><th>해시 확인</th><th>SHA-256</th></tr>
             </thead>
             <tbody>{''.join(ev_rows)}</tbody>
           </table>
