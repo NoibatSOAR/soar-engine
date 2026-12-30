@@ -78,9 +78,9 @@ class MsgacctTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.api = self.make(self.server.server_port)
 
-    def make(self, port):
+    def make(self, port, timeout_s=0.3):
         with mock.patch.object(msgacct.ssl, "create_default_context"):
-            return MessengerAccounts("127.0.0.1", port, Path("x.pem"), TOKEN, 0.3)
+            return MessengerAccounts("127.0.0.1", port, Path("x.pem"), TOKEN, timeout_s)
 
     def ask(self, function, *answer):
         self.server.answer = answer
@@ -214,7 +214,8 @@ class MsgacctTest(unittest.TestCase):
 
     def test_timeout_is_for_the_whole_answer(self):
         """머리와 본문이 따로 늦어도 합쳐서 제한 시간을 넘기면 기다리지 않는다."""
-        self.server.slow = 0.2
+        self.api = self.make(self.server.server_port, 1.0)  # PC가 바빠 연결이 조금 늦어도 결과가 바뀌지 않는 길이
+        self.server.slow = 0.7
         self.assertEqual(self.ask("block", 200, {"status": "disabled", "changed": True}).status, "no_answer")
         self.server.slow = 0.05
         self.assertEqual(self.ask("block", 200, {"status": "disabled", "changed": True}).status, "accepted")

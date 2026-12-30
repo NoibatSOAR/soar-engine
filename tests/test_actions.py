@@ -752,7 +752,7 @@ class RetryTest(ActBase):
             with self.subTest(change=change.__name__):
                 self.setUp()
                 self.account.answers["block"] = [BUSY]
-                self.suspend()
+                self.suspend(at=datetime.now(KST) - timedelta(seconds=1))  # 바로 뒤의 해제와 같은 밀리초에 찍히지 않게 한다
                 change()
                 self.assertEqual(self.suspend(at=datetime.now(KST) + timedelta(seconds=1)), ("act", "rule"))
                 self.assertEqual([a["state"] for a in self.rows("actions")], ["failed", "active"])
