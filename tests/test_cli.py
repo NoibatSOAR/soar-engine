@@ -468,16 +468,37 @@ class LiveTest(CommandBase):
         self.log.clear()
         code, out, err = self.release("A-2")
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("결과 불명", err)
+        self.assertIn("결과 불명: A-2 1.1.1.1 (규칙 11번)", err)
         self.assertEqual(self.log, ["release", "check", "check", "check", "check", "check"])
         a2 = self.store.get_action("A-2")
         self.assertEqual((a2["state"], a2["doing"]), ("unknown", "release"))
+
+    def test_release_accepted_but_still_seen_is_not_called_a_failure(self):
+        """해제가 접수됐는데 규칙이 아직 보이면 실패라고 하지 않고, 어디서 확인하는지 알려 준다."""
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10)
+        self.modules["ip"].on = {"8.8.8.8": 10}
+        self.modules["ip"].answers["release"] = [Result("accepted")]
+        code, out, err = self.release("A-1")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("결과 불명: A-1 8.8.8.8 (규칙 10번)", err)
+        self.assertIn("noibatctl status", err)
+        self.assertNotIn("풀지 못함", err)
+        a = self.store.get_action("A-1")
+        self.assertEqual((a["state"], a["doing"]), ("unknown", "release"))
+        self.assertIsNotNone(a["release_accepted_at"])
+
+        self.log.clear()
+        code, _, err = self.release("A-1")  # 다시 실행해도 요청하지 않고 같은 곳을 알려 준다
+        self.assertEqual((code, self.log), (1, []))
+        self.assertIn("이미 해제가 접수된 조치", err)
+        self.assertIn("noibatctl status", err)
 
     def test_release_refused_and_mismatch(self):
         self.put("active", "8.8.8.8", target_type="ip", rule_number=10)
         self.modules["ip"].answers["release"] = [Result("refused", error="UnauthorizedOperation")]
         code, out, err = self.release("A-1")
         self.assertEqual((code, out), (1, ""))
+        self.assertIn("풀지 못함: A-1", err)
         self.assertIn("UnauthorizedOperation", err)
         self.assertEqual(self.log, ["release"])
         self.assertEqual(self.store.get_action("A-1")["state"], "active")
@@ -487,6 +508,7 @@ class LiveTest(CommandBase):
         self.log.clear()
         code, out, err = self.release("A-2")
         self.assertEqual((code, out), (1, ""))
+        self.assertIn("풀지 못함: A-2", err)  # 해제를 요청하지 않았다
         self.assertIn("11번이 다른 규칙임", err)
         self.assertEqual(self.log, ["release"])
         self.assertEqual(self.store.get_action("A-2")["state"], "unknown")
