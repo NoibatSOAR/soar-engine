@@ -284,6 +284,7 @@ class Playbook:
         self._not_before: dict[int, float] = {}  # 조치 번호마다 다시 볼 때(time.monotonic). 껐다 켜면 처음부터 센다
         self._tries: Counter = Counter()  # 조치 번호마다 다시 하기로 한 횟수
         self._no_more: set[int] = set()  # 다시 요청해도 같은 오류가 나는 조치. 읽기만 한다
+        self._looked: dict[int, tuple[int, datetime, str, str]] = {}  # 조치를 읽은 때의 revision과 시각, 그때의 이유와 설명
         self._broken: dict[int, float] = {}  # recover가 예외를 낸 조치를 다시 볼 때
 
     def _module(self, a: dict) -> BlockModule | None:
@@ -476,24 +477,38 @@ class Playbook:
         return ""
 
     def _look(self, event: dict, v: Verdict) -> Verdict | None:
-        """걸려 있는 조치의 실제 상태를 읽어 판단 v를 끝맺는다. None이면 기록이 바뀌었으니 다시 판단하라는 뜻이다."""
+        """걸려 있는 조치의 실제 상태를 읽어 판단 v를 끝맺는다. None이면 기록이 바뀌었으니 다시 판단하라는 뜻이다.
+
+        이 경보가 난 뒤에 이미 읽어서 걸려 있었거나 읽지 못했으면 다시 읽지 않는다. 경보마다 읽으면 메신저의 조회 한도를
+        다 쓰거나 답을 기다리느라 다른 대상의 조치가 늦어진다.
+        """
         a, name = v.closing, f"A-{v.closing['action_id']}"
         if self.store.get_action(name) != a:
             return None
+        revision, read_at, reason, detail = self._looked.get(a["action_id"], (None, None, "", ""))
+        if revision == a["revision"] and time_of(event) <= read_at:
+            return replace(v, outcome="notify", reason=reason, detail=detail)
+
+        now, keep, reason, detail = datetime.now().astimezone(), False, "state_unreadable", name
         if a["state"] != "active":
-            if self.settle(a, 1) or self.store.get_action(name) != a:  # 내가 못 바꿨어도 noibatctl이 먼저 확정했을 수 있다
+            found = self._read(a, 1)
+            if self._conclude(a, found) or self.store.get_action(name) != a:  # 내가 못 바꿨어도 noibatctl이 먼저 확정했을 수 있다
                 return None
-            return replace(v, outcome="notify", reason="state_unreadable", detail=name)
-        module = self.modules[a["target_type"]]
-        found = call(module.check, a["target_value"], a["rule_number"], broken="unreadable")
-        if found.status == "present":
-            if self._effect_seen(a, found):  # 효과를 지금 처음 봤으면 그보다 먼저 난 이 경보는 "조치한 뒤에도"가 아니다
-                return None
-            return replace(v, outcome="notify", reason="still_after", detail=name)
-        if found.status == "absent" and not just_asked(a, found.at):
-            return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside", closed_at=found.at)
-        why = f"걸려 있지 않으나 {too_early(a)}" if found.status == "absent" else found.error or "읽지 못함"
-        return replace(v, outcome="notify", reason="state_unreadable", detail=f"{name}, {why}")
+        else:
+            found = call(self.modules[a["target_type"]].check, a["target_value"], a["rule_number"], broken="unreadable")
+            if found.status == "present":
+                if self._effect_seen(a, found):  # 효과를 지금 처음 봤으면 그보다 먼저 난 이 경보는 "조치한 뒤에도"가 아니다
+                    return None
+                reason = "still_after"
+                keep = found.cleared is not False  # 연결이 남아 있으면 끊긴 때를 알아야 하므로 다음에도 읽는다
+            elif found.status == "absent" and not just_asked(a, found.at):
+                return replace(v, outcome="notify", reason="released_outside", detail=name, closes="outside", closed_at=found.at)
+            else:
+                why = f"걸려 있지 않으나 {too_early(a)}" if found.status == "absent" else found.error or "읽지 못함"
+                detail = f"{name}, {why}"
+        if keep or found.status == "unreadable":  # 걸려 있지 않다는 답은 시간이 지나야 믿을 수 있으므로 다시 쓰지 않는다
+            self._looked[a["action_id"]] = a["revision"], now, reason, detail
+        return replace(v, outcome="notify", reason=reason, detail=detail)
 
     def _look_released(self, v: Verdict) -> Verdict:
         """화면 해제로 닫으려는 조치가 정말 풀려 있는지 읽는다. 풀려 있지 않으면 닫지 않고 알리기만 한다.
