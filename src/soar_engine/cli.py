@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from soar_engine import policy
+from soar_engine.blocker import call, verify
 from soar_engine.engine import connect
 from soar_engine.playbook import RELEASE_WAIT, Playbook
 from soar_engine.store import AT_SQL, COLUMNS, KST, OBSERVING, OPEN, Store, is_ours, just_asked, stamp, too_early
@@ -219,6 +220,54 @@ def _line(a: dict, now: datetime, warn: timedelta, notes: dict) -> tuple:
     )  # fmt: skip
 
 
+def _release(args: argparse.Namespace) -> None:
+    """걸려 있는 조치 하나를 풀고 결과를 기록·알린다."""
+    if not args.policy:
+        raise Failed(f"정책 파일을 알 수 없음. --policy나 환경 변수 {POLICY_ENV}로 알려 줘야 함")
+    rules = policy.load(args.policy)
+    if rules.mode != "respond":
+        raise Failed("관찰 모드의 정책으로는 해제할 수 없음")
+    by, reason = args.by.strip(), args.reason.strip()
+    if not by:
+        raise Failed("푼 사람이 비었음")
+    if reason not in rules.release_reasons:
+        raise Failed(f"이유는 {', '.join(rules.release_reasons)} 가운데 하나여야 함")
+    store = open_store(args.db)
+    try:
+        a = store.get_action(args.action)
+        if not a:
+            raise Failed(f"조치를 찾을 수 없음: {args.action}")
+        ref = f"A-{a['action_id']}"
+        if a["state"] not in ("active", "unknown"):
+            raise Failed(f"해제할 수 없는 상태임: {ref} ({STATES[a['state']]})")
+        if a["release_accepted_at"]:
+            raise Failed(f"이미 해제가 접수된 조치임: {ref}")
+        if not rules.covers(a):
+            raise Failed(_elsewhere(a))
+        module = connect(rules, {a["target_type"]})[a["target_type"]]
+        a = store.begin_release(ref, by, reason)
+        if not a:
+            raise Failed(f"해제를 시작하지 못함(상태가 바뀜): {ref}")
+        sent, found = call(module.release, a["target_value"], a["rule_number"], broken="no_answer"), None
+        a = store.release_answered(a, sent)
+        if sent.status in ("accepted", "no_answer"):
+            found = verify(
+                module, a["target_value"], a["rule_number"], "absent", rules.verify_attempts, rules.verify_interval_s
+            )
+        state = store.finish_release(a, sent, found)
+        after = store.get_action(ref)
+        rule = f" (규칙 {after['rule_number']}번)" if after["rule_number"] is not None else ""
+        if state == "released":
+            note = " [엔진 밖에서 이미 풀려 있음]" if after["release_path"] == "outside" else ""
+            print(f"풀림: {ref} {after['target_value']}{rule}{note}")
+            return
+        why = (found or sent).error or after["error"]
+        tail = f" ({why})" if why else ""
+        raise Failed(f"풀지 못함: {ref} {after['target_value']} — 현재 상태 {STATES[state]}{tail}")
+    finally:
+        store.close()
+
+
 def _run_start(args: argparse.Namespace) -> None:
     if not args.name.strip():
         raise Failed("실행의 이름이 비었음")
@@ -308,6 +357,14 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--check", action="store_true", help="조치됨도 모두 실제 상태와 대조한다. 메신저 서버에 조회 기록이 남는다")
     c.add_argument("--all", action="store_true", help="끝난 조치와 '했을 것'도 보여 준다")
     c.set_defaults(run=_status)
+
+    c = sub.add_parser("release", help="걸려 있는 IP 차단이나 계정 정지를 푼다")
+    db_option(c)
+    c.add_argument("--policy", type=Path, default=os.environ.get(POLICY_ENV), help="해제에 쓸 대응 모드 정책 파일")
+    c.add_argument("action", help="조치 번호. 예: A-12")
+    c.add_argument("--by", required=True, help="푼 사람")
+    c.add_argument("--reason", required=True, help="푼 이유. 정책 파일의 release.reasons 가운데 하나")
+    c.set_defaults(run=_release)
 
     c = sub.add_parser("run", help="테스트 실행을 다룬다").add_subparsers(required=True, metavar="명령")
     c = c.add_parser("start", help="새 테스트 실행을 시작한다. 이보다 먼저 난 경보로는 조치하지 않는다")
