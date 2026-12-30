@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from soar_engine import cli
+from soar_engine import blocker, cli
 from soar_engine.blocker import Result
 from soar_engine.store import COLUMNS, KST, OBSERVING, Store, stamp
 from tests.test_actions import Fake
@@ -376,7 +376,12 @@ class LiveTest(CommandBase):
         (self.dir / "empty.db").touch()
         for path in (other, text, self.dir / "empty.db"):
             before = path.read_bytes()
-            for argv in (("status",), ("run", "start", "x"), ("export", "--to", self.dir)):
+            for argv in (
+                ("status",),
+                ("release", "A-1", "--by", "x", "--reason", "test", "--policy", self.policy),
+                ("run", "start", "x"),
+                ("export", "--to", self.dir),
+            ):
                 with self.subTest(path=path.name, argv=argv):
                     self.assertEqual(self.ctl(*argv, "--db", path)[0], 1)
             self.assertEqual(path.read_bytes(), before)
@@ -384,7 +389,12 @@ class LiveTest(CommandBase):
 
     def test_missing_db_is_not_created(self):
         none = self.dir / "none.db"
-        for argv in (("status",), ("run", "start", "x"), ("export", "--to", self.dir)):
+        for argv in (
+            ("status",),
+            ("release", "A-1", "--by", "x", "--reason", "test", "--policy", self.policy),
+            ("run", "start", "x"),
+            ("export", "--to", self.dir),
+        ):
             with self.subTest(argv=argv):
                 self.assertEqual(self.ctl(*argv, "--db", none)[0], 1)
                 with mock.patch.dict(os.environ):
@@ -396,6 +406,150 @@ class LiveTest(CommandBase):
     def test_other_account_is_refused(self):
         with mock.patch.object(os, "geteuid", lambda: -1, create=True):
             self.assertIn("다른 계정", self.ctl("status", "--db", self.db)[2])
+
+    def release(self, action, *more, by="analyst", reason="test", policy_path=None):
+        pol = self.policy if policy_path is None else policy_path
+        argv = ["release", action, "--db", self.db, "--by", by, "--reason", reason]
+        if pol is not False:
+            argv += ["--policy", pol]
+        argv += list(more)
+        with (
+            mock.patch.object(blocker.time, "sleep"),
+            mock.patch.object(cli, "connect", lambda rules, kinds: {k: self.modules[k] for k in kinds}),
+        ):
+            return self.ctl(*argv)
+
+    def test_release_ip_and_account(self):
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10)
+        self.put("active", "user1")
+        self.modules["ip"].on = {"8.8.8.8": 10}
+        self.modules["account"].on = {"user1": None}
+
+        ip_only = self.modules.pop("account")
+        code, out, err = self.release("A-1", by="analyst", reason="test")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("풀림: A-1 8.8.8.8 (규칙 10번)", out)
+        self.assertEqual(self.log, ["release", "check"])
+        a1 = self.store.get_action("A-1")
+        self.assertEqual((a1["state"], a1["release_path"], a1["released_by"], a1["release_reason"]), ("released", "command", "analyst", "test"))
+
+        self.modules["account"] = ip_only
+        self.modules.pop("ip")
+        self.log.clear()
+        code, out, err = self.release("a-2", by="analyst", reason="false_positive")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("풀림: A-2 user1", out)
+        self.assertEqual(self.log, ["release", "check"])
+        a2 = self.store.get_action("A-2")
+        self.assertEqual((a2["state"], a2["release_path"], a2["released_by"], a2["release_reason"]), ("released", "command", "analyst", "false_positive"))
+        self.assertEqual(len(self.store._rows("SELECT * FROM notices WHERE reason = 'released'")), 2)
+
+    def test_release_already_absent_skips_verify(self):
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10)
+        code, out, err = self.release("A-1")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("엔진 밖에서 이미 풀려 있음", out)
+        self.assertEqual(self.log, ["release"])
+        a = self.store.get_action("A-1")
+        self.assertEqual((a["state"], a["release_path"]), ("released", "outside"))
+
+    def test_release_no_answer_and_exception_verify(self):
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10)
+        self.modules["ip"].answers["release"] = [RuntimeError("boom")]
+        code, out, err = self.release("A-1")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("풀림: A-1 8.8.8.8", out)
+        self.assertEqual(self.log, ["release", "check"])
+        self.assertEqual(self.store.get_action("A-1")["state"], "released")
+
+        self.put("active", "1.1.1.1", target_type="ip", rule_number=11)
+        self.modules["ip"].on = {"1.1.1.1": 11}
+        self.modules["ip"].answers["release"] = [Result("no_answer", error="timeout")]
+        self.log.clear()
+        code, out, err = self.release("A-2")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("결과 불명", err)
+        self.assertEqual(self.log, ["release", "check", "check", "check", "check", "check"])
+        a2 = self.store.get_action("A-2")
+        self.assertEqual((a2["state"], a2["doing"]), ("unknown", "release"))
+
+    def test_release_refused_and_mismatch(self):
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10)
+        self.modules["ip"].answers["release"] = [Result("refused", error="UnauthorizedOperation")]
+        code, out, err = self.release("A-1")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("UnauthorizedOperation", err)
+        self.assertEqual(self.log, ["release"])
+        self.assertEqual(self.store.get_action("A-1")["state"], "active")
+
+        self.put("active", "1.1.1.1", target_type="ip", rule_number=11)
+        self.modules["ip"].answers["release"] = [Result("mismatch", error="11번이 다른 규칙임")]
+        self.log.clear()
+        code, out, err = self.release("A-2")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("11번이 다른 규칙임", err)
+        self.assertEqual(self.log, ["release"])
+        self.assertEqual(self.store.get_action("A-2")["state"], "unknown")
+
+    def test_release_refuses_other_acl_before_begin_release(self):
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10, acl_id="acl-aaaaaaaa", region="ap-northeast-2")
+        self.put("unknown", "1.1.1.1", target_type="ip", rule_number=11, doing="block", acl_id=None)
+        for ref, want in (("A-1", "acl-aaaaaaaa"), ("A-2", "모름")):
+            with self.subTest(ref=ref):
+                with mock.patch.object(cli, "connect", side_effect=AssertionError("connect 호출되면 안 됨")):
+                    code, out, err = self.ctl(
+                        "release", ref, "--db", self.db, "--policy", self.policy, "--by", "analyst", "--reason", "test"
+                    )
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(f"다른 네트워크 ACL({want})", err)
+        self.assertEqual((self.log, self.states()), ([], ["active", "unknown"]))
+
+    def test_release_refuses_bad_inputs_and_states(self):
+        self.put("active", "user1")
+        with mock.patch.dict(os.environ):
+            os.environ.pop(cli.POLICY_ENV, None)
+            code, _, err = self.release("A-1", policy_path=False)
+        self.assertEqual(code, 1)
+        self.assertIn(cli.POLICY_ENV, err)
+
+        code, _, err = self.release("A-1", policy_path=EXAMPLE)
+        self.assertEqual(code, 1)
+        self.assertIn("관찰 모드", err)
+
+        self.assertEqual(self.release("A-1", by="   ")[0], 1)
+        code, _, err = self.release("A-1", reason="bogus")
+        self.assertEqual(code, 1)
+        self.assertIn("false_positive", err)
+
+        self.assertEqual(self.release("A-99")[0], 1)
+
+        for idx, st in enumerate(("released", "failed", "planned", "would_act", "releasing"), start=2):
+            self.put(st, f"u{idx}")
+            code, _, err = self.release(f"A-{idx}")
+            self.assertEqual(code, 1)
+            self.assertIn("해제할 수 없는 상태", err)
+
+        self.put("active", "user_done", release_accepted_at=stamp())
+        code, _, err = self.release("A-7")
+        self.assertEqual(code, 1)
+        self.assertIn("이미 해제가 접수된 조치", err)
+        self.assertEqual(self.log, [])
+
+    def test_release_connect_error_and_race_keep_db_clean(self):
+        self.put("active", "8.8.8.8", target_type="ip", rule_number=10)
+        with mock.patch.object(cli, "connect", side_effect=cli.policy.PolicyError(["자격증명 없음"])):
+            code, _, err = self.ctl(
+                "release", "A-1", "--db", self.db, "--policy", self.policy, "--by", "analyst", "--reason", "test"
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("자격증명 없음", err)
+        self.assertEqual(self.store.get_action("A-1")["state"], "active")
+
+        with mock.patch.object(Store, "begin_release", return_value=None):
+            code, _, err = self.release("A-1")
+        self.assertEqual(code, 1)
+        self.assertIn("상태가 바뀜", err)
+        self.assertEqual(self.log, [])
 
 
 if __name__ == "__main__":
