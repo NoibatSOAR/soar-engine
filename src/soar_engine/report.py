@@ -37,7 +37,7 @@ KIND_NAMES = {
 
 OUTCOME_NAMES = {
     "act": "자동 조치",
-    "would_act": "조치 예정(관찰)",
+    "would_act": "했을 것(관찰)",
     "notify": "알림",
     "record": "기록",
 }
@@ -617,11 +617,15 @@ def render_html(data: ReportData, title: str | None = None) -> str:
 
     outcome_counts = Counter(d["outcome"] for d in data.decisions)
     state_counts = Counter(a["state"] for a in data.actions)
-    ip_actions = [a for a in data.actions if a["target_type"] == "ip"]
-    acct_actions = [a for a in data.actions if a["target_type"] == "account"]
+    real_actions = [a for a in data.actions if a["state"] != "would_act"]
+    would_actions = [a for a in data.actions if a["state"] == "would_act"]
+    real_ip = [a for a in real_actions if a["target_type"] == "ip"]
+    real_acct = [a for a in real_actions if a["target_type"] == "account"]
+    would_ip = [a for a in would_actions if a["target_type"] == "ip"]
+    would_acct = [a for a in would_actions if a["target_type"] == "account"]
 
-    has_would = any(a["state"] == "would_act" for a in data.actions)
-    has_real = any(a["state"] != "would_act" for a in data.actions)
+    has_would = bool(would_actions)
+    has_real = bool(real_actions)
     engine_modes = [
         t["detail"].split(",")[0].strip()
         for t in data.timeline
@@ -633,10 +637,10 @@ def render_html(data: ReportData, title: str | None = None) -> str:
     )
 
     detect_durations = [
-        sec for a in data.actions if (sec := _seconds_between(a["first_alert_at"], a["confirmed_at"])) is not None
+        sec for a in real_actions if (sec := _seconds_between(a["first_alert_at"], a["confirmed_at"])) is not None
     ]
     plan_durations = [
-        sec for a in data.actions if (sec := _seconds_between(a["planned_at"], a["confirmed_at"])) is not None
+        sec for a in real_actions if (sec := _seconds_between(a["planned_at"], a["confirmed_at"])) is not None
     ]
     avg_detect = sum(detect_durations) / len(detect_durations) if detect_durations else None
     max_detect = max(detect_durations) if detect_durations else None
@@ -683,22 +687,27 @@ def render_html(data: ReportData, title: str | None = None) -> str:
         key = (d["rule_id"], d["kind"])
         by_rule.setdefault(key, Counter())[d["outcome"]] += 1
 
+    show_would_col = bool(outcome_counts["would_act"])
     rule_rows = []
     for (rule_id, kind), counts in sorted(by_rule.items()):
         total = counts.total()
+        would_td = f"<td class='num'>{counts['would_act']}</td>" if show_would_col else ""
         rule_rows.append(
             "<tr>"
             f"<td><code>{_e(rule_id)}</code></td>"
             f"<td>{_e(RULE_NAMES.get(rule_id, '-'))}</td>"
             f"<td>{_e(KIND_NAMES.get(kind, kind))}</td>"
             f"<td class='num'>{total}</td>"
-            f"<td class='num'>{counts['act'] + counts['would_act']}</td>"
+            f"<td class='num'>{counts['act']}</td>"
+            f"{would_td}"
             f"<td class='num'>{counts['notify']}</td>"
             f"<td class='num'>{counts['record']}</td>"
             "</tr>"
         )
+    rule_colspan = 8 if show_would_col else 7
     if not rule_rows:
-        rule_rows.append("<tr><td colspan='7' class='empty'>이 실행에 기록된 탐지 경보가 없습니다.</td></tr>")
+        rule_rows.append(f"<tr><td colspan='{rule_colspan}' class='empty'>이 실행에 기록된 탐지 경보가 없습니다.</td></tr>")
+    would_th = '<th class="num">했을 것</th>' if show_would_col else ""
 
     reason_counts = Counter((d["outcome"], d["reason"]) for d in data.decisions)
     reason_rows = []
@@ -810,18 +819,29 @@ def render_html(data: ReportData, title: str | None = None) -> str:
             "</tr>"
         )
     if not action_rows:
-        action_rows.append("<tr><td colspan='9' class='empty'>이 실행에 기록된 차단·정지 조치가 없습니다.</td></tr>")
-
-    mttr_strip = ""
-    if detect_durations:
-        mttr_strip = (
-            "<div class='summary-strip'>"
-            f"<span>탐지→확인 평균 <strong>{_e(_fmt_seconds(avg_detect))}</strong></span>"
-            f"<span>최소 <strong>{_e(_fmt_seconds(min(detect_durations)))}</strong></span>"
-            f"<span>최대 <strong>{_e(_fmt_seconds(max_detect))}</strong></span>"
-            f"<span>판단→확인 평균 <strong>{_e(_fmt_seconds(avg_plan))}</strong></span>"
-            "</div>"
+        empty_actions = (
+            "이 실행에 기록된 했을 것(조치 예정) 내역이 없습니다."
+            if observe_only
+            else "이 실행에 기록된 차단·정지 조치가 없습니다."
         )
+        action_rows.append(f"<tr><td colspan='9' class='empty'>{empty_actions}</td></tr>")
+
+    action_strip_parts: list[str] = []
+    if would_actions:
+        action_strip_parts.append(f"<span>실제 조치 <strong>{len(real_actions)}건</strong></span>")
+        action_strip_parts.append(
+            f"<span>했을 것 <strong>{len(would_actions)}건</strong> (IP {len(would_ip)} · 계정 {len(would_acct)})</span>"
+        )
+    if detect_durations:
+        action_strip_parts.extend(
+            [
+                f"<span>탐지→확인 평균 <strong>{_e(_fmt_seconds(avg_detect))}</strong></span>",
+                f"<span>최소 <strong>{_e(_fmt_seconds(min(detect_durations)))}</strong></span>",
+                f"<span>최대 <strong>{_e(_fmt_seconds(max_detect))}</strong></span>",
+                f"<span>판단→확인 평균 <strong>{_e(_fmt_seconds(avg_plan))}</strong></span>",
+            ]
+        )
+    action_strip = f"<div class='summary-strip'>{''.join(action_strip_parts)}</div>" if action_strip_parts else ""
 
     # 4. 감사 타임라인 + 관제 방 알림 이력
     tl_rows = []
@@ -919,7 +939,15 @@ def render_html(data: ReportData, title: str | None = None) -> str:
         if detect_durations
         else "<span>확인 완료된 조치 없음</span>"
     )
-    action_sub_parts = [f"<span>IP 차단 {len(ip_actions)}</span>", f"<span>계정 정지 {len(acct_actions)}</span>"]
+    decision_sub_parts = [f"<span>조치 {outcome_counts['act']}</span>"]
+    if outcome_counts["would_act"]:
+        decision_sub_parts.append(f"<span class='txt-warn'>했을 것 {outcome_counts['would_act']}</span>")
+    decision_sub_parts.append(f"<span>알림 {outcome_counts['notify']}</span>")
+    decision_sub_parts.append(f"<span>기록 {outcome_counts['record']}</span>")
+
+    action_sub_parts: list[str] = []
+    if real_actions or not would_actions:
+        action_sub_parts.extend([f"<span>IP 차단 {len(real_ip)}</span>", f"<span>계정 정지 {len(real_acct)}</span>"])
     if state_counts["active"]:
         action_sub_parts.append(f"<span class='txt-danger'><i class='dot danger'></i>유지 {state_counts['active']}</span>")
     if state_counts["released"]:
@@ -928,6 +956,23 @@ def render_html(data: ReportData, title: str | None = None) -> str:
         action_sub_parts.append(f"<span class='txt-danger'><i class='dot danger'></i>실패 {state_counts['failed']}</span>")
     if state_counts["unknown"]:
         action_sub_parts.append(f"<span class='txt-warn'><i class='dot warn'></i>불명 {state_counts['unknown']}</span>")
+    if would_actions:
+        action_sub_parts.append(f"<span class='txt-warn'><i class='dot warn'></i>했을 것 {len(would_actions)}</span>")
+        if not real_actions:
+            action_sub_parts.extend([f"<span>IP {len(would_ip)}</span>", f"<span>계정 {len(would_acct)}</span>"])
+
+    if observe_only:
+        actions_tab_html = f'했을 것 <span class="cnt">{len(would_actions)}</span>'
+        actions_heading = "3. 했을 것 내역 (관찰 모드)"
+    elif would_actions:
+        actions_tab_html = (
+            f'차단·정지 조치 <span class="cnt">{len(real_actions)}</span>'
+            f'<span class="cnt warn">+{len(would_actions)}</span>'
+        )
+        actions_heading = "3. 차단 · 정지 조치 및 해제 내역"
+    else:
+        actions_tab_html = f'차단·정지 조치 <span class="cnt">{len(real_actions)}</span>'
+        actions_heading = "3. 차단 · 정지 조치 및 해제 내역"
 
     notice_status_note = []
     if skipped_notices:
@@ -1058,14 +1103,18 @@ def render_html(data: ReportData, title: str | None = None) -> str:
     border-bottom-color: var(--accent);
     background: var(--accent-soft);
   }}
-  #tab-overview:checked ~ .topbar label[for="tab-overview"] .cnt,
-  #tab-ioc:checked ~ .topbar label[for="tab-ioc"] .cnt,
-  #tab-actions:checked ~ .topbar label[for="tab-actions"] .cnt,
-  #tab-timeline:checked ~ .topbar label[for="tab-timeline"] .cnt,
-  #tab-manual:checked ~ .topbar label[for="tab-manual"] .cnt,
-  #tab-evidence:checked ~ .topbar label[for="tab-evidence"] .cnt {{
+  #tab-overview:checked ~ .topbar label[for="tab-overview"] .cnt:not(.warn),
+  #tab-ioc:checked ~ .topbar label[for="tab-ioc"] .cnt:not(.warn),
+  #tab-actions:checked ~ .topbar label[for="tab-actions"] .cnt:not(.warn),
+  #tab-timeline:checked ~ .topbar label[for="tab-timeline"] .cnt:not(.warn),
+  #tab-manual:checked ~ .topbar label[for="tab-manual"] .cnt:not(.warn),
+  #tab-evidence:checked ~ .topbar label[for="tab-evidence"] .cnt:not(.warn) {{
     background: var(--accent);
     color: #ffffff;
+  }}
+  .tab-btn .cnt.warn {{
+    background: var(--warn-bg);
+    color: var(--warn-fg);
   }}
 
   .wrap {{ max-width: 1200px; margin: 0 auto; padding: 18px 20px 28px; }}
@@ -1241,14 +1290,27 @@ def render_html(data: ReportData, title: str | None = None) -> str:
   .badge.info {{ background: var(--info-bg); color: var(--info-fg); }}
   .badge.muted {{ background: var(--muted-bg); color: var(--muted-fg); }}
   footer {{ text-align: center; color: var(--muted); font-size: 12px; margin-top: 8px; }}
-  @page {{ size: A4; margin: 14mm; }}
+  @page {{ size: A4; margin: 12mm; }}
   @media print {{
-    body {{ background: #ffffff; font-size: 12px; }}
+    body {{ background: #ffffff; font-size: 11px; }}
     .topbar {{ position: static; border-bottom: 2px solid var(--text); backdrop-filter: none; }}
+    .topbar-inner {{ max-width: none; padding: 6px 0 0; }}
     .tabs {{ display: none; }}
-    .wrap {{ padding: 12px 0 0; }}
+    .wrap {{ max-width: none; padding: 10px 0 0; }}
     .panel {{ display: block !important; }}
-    header.doc-meta, .kpi-panel, section {{ break-inside: avoid; box-shadow: none; }}
+    .grid-2 {{ grid-template-columns: 1fr; }}
+    section {{ padding: 10px 12px; margin-bottom: 12px; box-shadow: none; }}
+    header.doc-meta, .kpi-panel, tr {{ break-inside: avoid; box-shadow: none; }}
+    h2, h3, .summary-strip {{ break-after: avoid; }}
+    .table-wrap {{ overflow: visible; }}
+    table {{ font-size: 10px; line-height: 1.35; }}
+    th, td {{ padding: 4px 5px; overflow-wrap: anywhere; }}
+    th {{ white-space: normal; }}
+    td.mono, .mono {{ font-size: 9.5px; white-space: normal; overflow-wrap: break-word; }}
+    code {{ font-size: 9.5px; padding: 0 3px; word-break: normal; overflow-wrap: break-word; }}
+    .hash, code.hash {{ font-size: 9px; word-break: break-all; }}
+    .sub {{ font-size: 9.5px; }}
+    .badge {{ font-size: 9.5px; padding: 1px 6px; }}
   }}
 </style>
 </head>
@@ -1274,7 +1336,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
       <div class="tabs" role="tablist">
         <label class="tab-btn" for="tab-overview">개요</label>
         <label class="tab-btn" for="tab-ioc">탐지 대상 <span class="cnt">{len(iocs)}</span></label>
-        <label class="tab-btn" for="tab-actions">차단·정지 조치 <span class="cnt">{len(data.actions)}</span></label>
+        <label class="tab-btn" for="tab-actions">{actions_tab_html}</label>
         <label class="tab-btn" for="tab-timeline">타임라인 <span class="cnt">{len(data.timeline)}</span></label>
         <label class="tab-btn" for="tab-manual">수동 해제 <span class="cnt">{len(manual_items)}</span></label>
         <label class="tab-btn" for="tab-evidence">증거 확인 <span class="cnt">{len(data.evidence)}</span></label>
@@ -1303,15 +1365,11 @@ def render_html(data: ReportData, title: str | None = None) -> str:
           <div class="kpi-cell">
             <div class="label">탐지 · 판단 경보</div>
             <div class="value">{len(data.decisions)}<span class="unit">건</span></div>
-            <div class="detail">
-              <span>조치 {outcome_counts['act'] + outcome_counts['would_act']}</span>
-              <span>알림 {outcome_counts['notify']}</span>
-              <span>기록 {outcome_counts['record']}</span>
-            </div>
+            <div class="detail">{''.join(decision_sub_parts)}</div>
           </div>
           <div class="kpi-cell">
             <div class="label">차단 · 정지 조치</div>
-            <div class="value {'danger' if data.actions else 'neutral'}">{len(data.actions)}<span class="unit">건</span></div>
+            <div class="value {'danger' if real_actions else 'neutral'}">{len(real_actions)}<span class="unit">건</span></div>
             <div class="detail">{''.join(action_sub_parts)}</div>
           </div>
           <div class="kpi-cell">
@@ -1342,7 +1400,7 @@ def render_html(data: ReportData, title: str | None = None) -> str:
             <h3>룰별 탐지 현황</h3>
             <table>
               <thead>
-                <tr><th>룰 ID</th><th>설명</th><th>갈래</th><th class="num">합계</th><th class="num">조치</th><th class="num">알림</th><th class="num">기록</th></tr>
+                <tr><th>룰 ID</th><th>설명</th><th>갈래</th><th class="num">합계</th><th class="num">조치</th>{would_th}<th class="num">알림</th><th class="num">기록</th></tr>
               </thead>
               <tbody>{''.join(rule_rows)}</tbody>
             </table>
@@ -1383,8 +1441,8 @@ def render_html(data: ReportData, title: str | None = None) -> str:
 
     <div class="panel panel-actions">
       <section>
-        <h2>3. 차단 · 정지 조치 및 해제 내역</h2>
-        {mttr_strip}
+        <h2>{actions_heading}</h2>
+        {action_strip}
         <div class="table-wrap">
           <table>
             <thead>

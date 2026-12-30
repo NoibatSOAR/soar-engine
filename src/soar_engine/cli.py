@@ -328,10 +328,13 @@ def _report(args: argparse.Namespace) -> None:
     )
     bad = sum(1 for item in data.evidence if item.status in ("mismatch", "missing"))
     tail = f" (무결성 이상 {bad}건)" if bad else ""
+    real = sum(1 for a in data.actions if a["state"] != "would_act")
+    would = len(data.actions) - real
+    would_part = f", 했을 것 {would}건" if would else ""
     print(
         f"{args.out}\n"
         f"실행 {data.run['run_id']}. {data.run['name']} — "
-        f"판단 {len(data.decisions)}건, 조치 {len(data.actions)}건, "
+        f"판단 {len(data.decisions)}건, 조치 {real}건{would_part}, "
         f"알림 {len(data.notices)}건, 증거 {len(data.evidence)}건{tail}"
     )
 

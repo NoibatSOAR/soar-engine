@@ -231,10 +231,59 @@ class ReportTest(unittest.TestCase):
         code, stdout, stderr = self._ctl("report", "--from", self.copy, "--out", self.out, "--run", "1")
         self.assertEqual((code, stderr), (0, ""))
         self.assertIn("실행 1. 1차 테스트", stdout)
+        self.assertIn("판단 1건, 조치 0건, 했을 것 1건", stdout)
         html_text = self.out.read_text(encoding="utf-8")
         self.assertIn("관찰 모드 기록", html_text)
         self.assertIn("user1", html_text)
         self.assertNotIn("198.51.100.10", html_text)
+        # 관찰 모드에서는 실제 차단·정지 조치가 0건으로 보이고 '했을 것'으로 따로 세어져야 한다
+        self.assertIn('<div class="label">차단 · 정지 조치</div>\n            <div class="value neutral">0<span class="unit">건</span></div>', html_text)
+        self.assertIn("했을 것 1</span>", html_text)
+        self.assertIn("<span>IP 0</span><span>계정 1</span>", html_text)
+        self.assertNotIn("<span>IP 차단", html_text)
+        self.assertIn('<th class="num">했을 것</th>', html_text)
+        self.assertIn('했을 것 <span class="cnt">1</span>', html_text)
+        self.assertIn("<h2>3. 했을 것 내역 (관찰 모드)</h2>", html_text)
+        self.assertIn("실제 조치 <strong>0건</strong>", html_text)
+
+    def test_mixed_run_counts_would_act_separately_and_print_css_avoids_clipping(self):
+        # 같은 실행 안에 관찰 모드 '했을 것' 1건과 실제 조치 2건이 섞인 경우
+        db = sqlite3.connect(self.copy)
+        db.execute(
+            "INSERT INTO events (alert_id, rule_id, kind, target_type, target_value,"
+            " occurred_at, alerted_at, received_at, file_name, raw)"
+            " VALUES ('2.9', '102002', 'messenger', 'account', 'user9', ?, ?, ?, '2.9.json', ?)",
+            (_ts(105), _ts(105), _ts(105), b"{}"),
+        )
+        cur = db.execute(
+            "INSERT INTO actions (run_id, target_type, target_value, state, alert_ids, requested_by, first_alert_at, planned_at)"
+            " VALUES (2, 'account', 'user9', 'would_act', '[\"2.9\"]', 'engine', ?, ?)",
+            (_ts(105), _ts(105.2)),
+        )
+        db.execute(
+            "INSERT INTO decisions (alert_id, run_id, outcome, reason, alert_ids, action_id, policy, decided_at)"
+            " VALUES ('2.9', 2, 'would_act', 'rule', '[\"2.9\"]', ?, 'v2 (def456)', ?)",
+            (cur.lastrowid, _ts(105.2)),
+        )
+        db.commit()
+        db.close()
+
+        code, stdout, stderr = self._ctl("report", "--from", self.copy, "--out", self.out)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("조치 2건, 했을 것 1건", stdout)
+        html_text = self.out.read_text(encoding="utf-8")
+        self.assertIn('<div class="value danger">2<span class="unit">건</span></div>', html_text)
+        self.assertIn("했을 것 1</span>", html_text)
+        self.assertIn('차단·정지 조치 <span class="cnt">2</span><span class="cnt warn">+1</span>', html_text)
+        self.assertIn("실제 조치 <strong>2건</strong>", html_text)
+        self.assertIn("했을 것 <strong>1건</strong> (IP 0 · 계정 1)", html_text)
+        self.assertIn('<th class="num">했을 것</th>', html_text)
+
+        # 인쇄(PDF 저장) 시 표가 잘리지 않도록 @media print 규칙이 들어 있는지 확인
+        print_css = html_text.split("@media print", 1)[1].split("</style>", 1)[0]
+        self.assertIn(".table-wrap { overflow: visible; }", print_css)
+        self.assertIn("white-space: normal;", print_css)
+        self.assertIn("font-size: 10px;", print_css)
 
     def test_evidence_directory_manifest_and_single_file(self):
         ev_dir = self.dir / "evidence"
