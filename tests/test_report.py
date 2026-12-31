@@ -2,13 +2,16 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from soar_engine import cli, report
+from soar_engine import cli, playbook, report
 from soar_engine.store import COLUMNS, KST, Store, stamp
 
 T0 = datetime(2026, 1, 5, 10, 0, tzinfo=KST)
@@ -207,7 +210,7 @@ class ReportTest(unittest.TestCase):
 
         html_text = self.out.read_text(encoding="utf-8")
         self.assertIn("2차 테스트", html_text)
-        self.assertIn("대응 모드 보고서", html_text)
+        self.assertIn("<dt>모드</dt><dd>대응</dd>", html_text)
         self.assertNotIn("1차 테스트", html_text)
         self.assertIn("198.51.100.10", html_text)
         self.assertIn("user2", html_text)
@@ -217,11 +220,14 @@ class ReportTest(unittest.TestCase):
         self.assertIn("시간 만료(자동)", html_text)
         self.assertIn("ACL: acl-0123456789abcdef0 (ap-northeast-2)", html_text)
         self.assertIn("2.1, 2.2, 2.3", html_text)
-        self.assertIn("평균 대응 시간", html_text)
-        self.assertIn("tab-overview", html_text)
-        self.assertIn("tab-ioc", html_text)
-        self.assertIn("tab-manual", html_text)
-        self.assertIn("tab-all", html_text)
+        self.assertIn("탐지→확인 평균", html_text)
+        self.assertIn("<dt>적용 정책</dt><dd>v2 (def456)</dd>", html_text)
+        # 탭 없이 한 페이지에 정해진 순서로 이어져야 한다
+        self.assertEqual(re.findall(r"<h2>(.*?)</h2>", html_text), [
+            "실행 결과", "대응 타임라인", "탐지 지표", "대응 조치와 해제", "관제 기록",
+            "증거 타임라인", "증거 상세", "조치하지 않은 경보", "참여자",
+        ])
+        self.assertNotIn("<input", html_text)
         self.assertNotIn("<script", html_text)
         self.assertIn("(#42)", html_text)
         self.assertIn("일치", html_text)
@@ -231,23 +237,23 @@ class ReportTest(unittest.TestCase):
         code, stdout, stderr = self._ctl("report", "--from", self.copy, "--out", self.out, "--run", "1")
         self.assertEqual((code, stderr), (0, ""))
         self.assertIn("실행 1. 1차 테스트", stdout)
-        self.assertIn("판단 1건, 조치 0건, 했을 것 1건", stdout)
+        self.assertIn("판단 1건, 조치 0건, 미실행 1건", stdout)
         html_text = self.out.read_text(encoding="utf-8")
-        self.assertIn("관찰 모드 기록", html_text)
+        self.assertIn("<dt>모드</dt><dd>관찰</dd>", html_text)
+        self.assertIn("기록만 있습니다", html_text)
         self.assertIn("user1", html_text)
         self.assertNotIn("198.51.100.10", html_text)
-        # 관찰 모드에서는 실제 차단·정지 조치가 0건으로 보이고 '했을 것'으로 따로 세어져야 한다
-        self.assertIn('<div class="label">차단 · 정지 조치</div>\n            <div class="value neutral">0<span class="unit">건</span></div>', html_text)
-        self.assertIn("했을 것 1</span>", html_text)
-        self.assertIn("<span>IP 0</span><span>계정 1</span>", html_text)
-        self.assertNotIn("<span>IP 차단", html_text)
-        self.assertIn('<th class="num">했을 것</th>', html_text)
-        self.assertIn('했을 것 <span class="cnt">1</span>', html_text)
-        self.assertIn("<h2>3. 했을 것 내역 (관찰 모드)</h2>", html_text)
+        # 관찰 모드에서는 실제 차단·정지 조치가 0건으로 보이고 '미실행'으로 따로 세어져야 한다
+        self.assertIn("<dt>차단 · 정지 조치</dt><dd>0건</dd>", html_text)
+        self.assertIn('<span class="txt-warn">미실행 <b>1</b></span>', html_text)
+        self.assertIn("<b>미실행 1건</b><span>IP 차단 <b>0</b></span><span>계정 정지 <b>1</b></span>", html_text)
+        self.assertNotIn("<span>유지 <b>", html_text)
+        self.assertIn('<th class="num">미실행</th>', html_text)
+        self.assertIn("<h2>미실행 내역 (관찰 모드)</h2>", html_text)
         self.assertIn("실제 조치 <strong>0건</strong>", html_text)
 
     def test_mixed_run_counts_would_act_separately_and_print_css_avoids_clipping(self):
-        # 같은 실행 안에 관찰 모드 '했을 것' 1건과 실제 조치 2건이 섞인 경우
+        # 같은 실행 안에 관찰 모드 '미실행' 1건과 실제 조치 2건이 섞인 경우
         db = sqlite3.connect(self.copy)
         db.execute(
             "INSERT INTO events (alert_id, rule_id, kind, target_type, target_value,"
@@ -270,20 +276,32 @@ class ReportTest(unittest.TestCase):
 
         code, stdout, stderr = self._ctl("report", "--from", self.copy, "--out", self.out)
         self.assertEqual((code, stderr), (0, ""))
-        self.assertIn("조치 2건, 했을 것 1건", stdout)
+        self.assertIn("조치 2건, 미실행 1건", stdout)
         html_text = self.out.read_text(encoding="utf-8")
-        self.assertIn('<div class="value danger">2<span class="unit">건</span></div>', html_text)
-        self.assertIn("했을 것 1</span>", html_text)
-        self.assertIn('차단·정지 조치 <span class="cnt">2</span><span class="cnt warn">+1</span>', html_text)
+        self.assertIn("<dt>차단 · 정지 조치</dt><dd>2건</dd>", html_text)
+        self.assertIn('<span class="txt-warn">미실행(별도) <b>1</b></span>', html_text)
         self.assertIn("실제 조치 <strong>2건</strong>", html_text)
-        self.assertIn("했을 것 <strong>1건</strong> (IP 0 · 계정 1)", html_text)
-        self.assertIn('<th class="num">했을 것</th>', html_text)
+        self.assertIn("미실행 <strong>1건</strong> (IP 0 · 계정 1)", html_text)
+        self.assertIn('<th class="num">미실행</th>', html_text)
 
         # 인쇄(PDF 저장) 시 표가 잘리지 않도록 @media print 규칙이 들어 있는지 확인
         print_css = html_text.split("@media print", 1)[1].split("</style>", 1)[0]
         self.assertIn(".table-wrap { overflow: visible; }", print_css)
         self.assertIn("white-space: normal;", print_css)
         self.assertIn("font-size: 10px;", print_css)
+
+    def test_unfinished_actions_are_counted_in_overview(self):
+        # 해제를 요청했지만 아직 확인하지 못한 조치도 개요에서 빠지지 않아야 한다
+        db = sqlite3.connect(self.copy)
+        db.execute(
+            "UPDATE actions SET state = 'releasing', released_at = NULL WHERE action_id ="
+            " (SELECT min(action_id) FROM actions WHERE run_id = 2)"
+        )
+        db.commit()
+        db.close()
+        code, _, stderr = self._ctl("report", "--from", self.copy, "--out", self.out)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("<span>진행 중 <b>1</b></span>", self.out.read_text(encoding="utf-8"))
 
     def test_evidence_directory_manifest_and_single_file(self):
         ev_dir = self.dir / "evidence"
@@ -371,7 +389,19 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((code, stderr), (0, ""))
         html_text = self.out.read_text(encoding="utf-8")
         self.assertNotIn("<script>", html_text)
-        self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", html_text)
+        self.assertIn("&lt;script&gt;alert(&#34;xss&#34;)&lt;/script&gt;", html_text)
+
+    def test_without_jinja2_only_the_report_fails(self):
+        """Jinja2가 없어도 noibatctl은 켜지고, 보고서만 이유를 적고 끝난다."""
+        code = "import sys; sys.modules['jinja2'] = None; from soar_engine import cli; sys.exit(cli.main(sys.argv[1:]))"
+        done = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", code, "report", "--from", self.copy, "--out", self.out],
+            capture_output=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("보고서를 만들려면 Jinja2가 있어야 함", done.stderr)
+        self.assertFalse(self.out.exists())
 
     def test_reads_legacy_db_without_new_notice_columns(self):
         legacy = self.dir / "legacy.db"
@@ -428,10 +458,9 @@ class ReportTest(unittest.TestCase):
         out3 = self.dir / "r3.html"
         out4 = self.dir / "r4.html"
         self.assertEqual(self._ctl("report", "--from", self.copy, "--out", out3, "--run", "3")[0], 0)
-        self.assertIn("관찰 모드 기록", out3.read_text(encoding="utf-8"))
+        self.assertIn("<dt>모드</dt><dd>관찰</dd>", out3.read_text(encoding="utf-8"))
         self.assertEqual(self._ctl("report", "--from", self.copy, "--out", out4, "--run", "4")[0], 0)
-        self.assertIn("대응 기록 보고서", out4.read_text(encoding="utf-8"))
-        self.assertNotIn("대응 모드 보고서", out4.read_text(encoding="utf-8"))
+        self.assertIn("<dt>모드</dt><dd>알 수 없음</dd>", out4.read_text(encoding="utf-8"))
 
     def test_manual_intervention_tab_includes_command_and_screen_releases(self):
         db = sqlite3.connect(self.copy)
@@ -464,6 +493,87 @@ class ReportTest(unittest.TestCase):
         self.assertIn("false_positive", html_text)
         self.assertIn("관리자 화면 해제 (엔진 외)", html_text)
         self.assertIn("other_user", html_text)
+
+    def test_run_name_stays_on_top_with_a_custom_title(self):
+        code, _, stderr = self._ctl("report", "--from", self.copy, "--out", self.out, "--title", "주간 보고")
+        self.assertEqual((code, stderr), (0, ""))
+        head = self.out.read_text(encoding="utf-8").split("<header", 1)[1].split("</header>", 1)[0]
+        self.assertIn("<h1>주간 보고</h1>", head)
+        self.assertIn("실행 #2 · 2차 테스트", head)
+
+    def test_every_reason_has_a_korean_name(self):
+        self.assertEqual(set(playbook.REASONS) - set(report.REASON_NAMES), set())
+
+    def _evidence(self, *paths: Path) -> dict[str, tuple[str, str]]:
+        """증거 이름마다 (상태, 비고)."""
+        data = report.load_data(self.copy, evidence_paths=list(paths))
+        self.assertEqual(len({e.name for e in data.evidence}), len(data.evidence))
+        return {e.name: (e.status, e.note) for e in data.evidence}
+
+    def test_sha256sums_is_checked_like_other_hash_lists(self):
+        ev_dir = self.dir / "sums"
+        (ev_dir / "web").mkdir(parents=True)
+        for name in ("good.log", "bad.log", "web/access.log"):
+            (ev_dir / name).write_text(f"{name}\n", encoding="utf-8")
+
+        def digest(name: str) -> str:
+            return hashlib.sha256((ev_dir / name).read_bytes()).hexdigest()
+
+        # 옆의 .sha256은 맞고 SHA256SUMS만 틀린 파일도 불일치로 나와야 한다
+        (ev_dir / "web" / "access.log.sha256").write_text(f"{digest('web/access.log')}  access.log\n", encoding="utf-8")
+        sums = ev_dir / "SHA256SUMS"
+        sums.write_text(
+            f"{digest('good.log')}  ./good.log\n"
+            f"{'0' * 64}  ./bad.log\n"
+            f"{'0' * 64}  ./web/access.log\n"
+            f"{digest('web/access.log.sha256')}  ./web/access.log.sha256\n"
+            f"{'a' * 64}  ./gone.log\n"
+            f"{hashlib.sha256(b'').hexdigest()}  ./SHA256SUMS\n",  # sha256sum * > SHA256SUMS로 만들면 자기 이름도 들어간다
+            encoding="utf-8",
+        )
+        found = self._evidence(ev_dir)
+        self.assertEqual(found.pop(self.copy.name)[0], "verified")
+        self.assertEqual(found, {
+            "good.log": ("verified", "SHA256SUMS 대조"),
+            "bad.log": ("mismatch", "SHA256SUMS 대조"),
+            "web/access.log": ("mismatch", "SHA256SUMS 대조"),
+            "web/access.log.sha256": ("verified", "SHA256SUMS 대조"),
+            "gone.log": ("missing", "SHA256SUMS에 있으나 파일 없음"),
+        })
+
+        # 목록 파일만 넘겨도 같고, 먼저 넘긴 파일도 뒤에 넘긴 목록과 대조한다
+        found = self._evidence(ev_dir / "bad.log", sums)
+        self.assertEqual(found["bad.log"], ("mismatch", "SHA256SUMS 대조"))
+        self.assertEqual(found["./web/access.log.sha256"], ("verified", "SHA256SUMS 대조"))
+        self.assertEqual(found["./gone.log"][0], "hash_only")
+        self.assertNotIn("./SHA256SUMS", found)
+
+    def test_source_db_is_checked_against_every_hash_list(self):
+        # 내보낼 때 만든 .sha256은 맞아도 SHA256SUMS의 값이 다르면 알려야 한다
+        sums = self.dir / "SHA256SUMS"
+        sums.write_text(f"{'0' * 64}  {self.copy.name}\n", encoding="utf-8")
+        self.assertEqual(self._evidence(sums), {self.copy.name: ("mismatch", "SHA256SUMS 대조")})
+
+    def test_hash_list_encodings(self):
+        log_file = self.dir / "접속.log"
+        log_file.write_text("GET /\n", encoding="utf-8")
+        line = f"{hashlib.sha256(log_file.read_bytes()).hexdigest()}  {log_file.name}\r\n"
+        manifest = self.dir / "list.sha256"
+        # Windows PowerShell의 >는 BOM이 있는 UTF-16 LE로 적는다
+        for raw in (line.encode("utf-16"), b"\xfe\xff" + line.encode("utf-16-be"), line.encode("utf-8-sig"), line.encode()):
+            with self.subTest(raw=raw[:4]):
+                manifest.write_bytes(raw)
+                self.assertEqual(self._evidence(manifest)[log_file.name], ("verified", "list.sha256 대조"))
+
+        # 읽을 수 없으면 이유를 적고 끝난다
+        for raw in (line.encode("cp949"), b"\xff\xfe\x00", line.encode("utf-16-le")):
+            with self.subTest(raw=raw[:4]):
+                manifest.write_bytes(raw)
+                code, _, stderr = self._ctl("report", "--from", self.copy, "--out", self.out, "--evidence", manifest)
+                self.assertEqual(code, 1)
+                self.assertIn("list.sha256", stderr)
+                self.assertRegex(stderr, "UTF-8이나 UTF-16|형식이 맞지 않음")
+                self.assertFalse(self.out.exists())
 
     def test_refuses_invalid_inputs_and_existing_output(self):
         # 엔진이 쓰고 있는 WAL DB 거부

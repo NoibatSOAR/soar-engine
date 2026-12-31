@@ -1,0 +1,417 @@
+{# Cortex XSOAR 기본 보고서(Investigation Summary)와 같은 순서로 이어지는 대응 기록 보고서. 값은 report.py의 _view()가 넘긴다. 넣는 값은 모두 자동으로 이스케이프된다. #}
+{% set state_tones = {
+  "active": "danger",
+  "released": "ok",
+  "failed": "fail",
+  "unknown": "warn",
+  "releasing": "warn",
+  "planned": "info",
+  "requested": "info",
+  "would_act": "muted",
+} %}
+{% set evidence_badges = {
+  "verified": ("일치", "ok"),
+  "mismatch": ("불일치", "danger"),
+  "missing": ("파일 없음", "danger"),
+  "hash_only": ("해시만 기재", "info"),
+  "computed": ("직접 계산", "muted"),
+} %}
+{# 아직 끝나지 않은 조치: 예정, 요청함, 해제 요청함 #}
+{% set pending = states.planned + states.requested + states.releasing %}
+{% macro badge(text, tone) %}<span class="badge {{ tone }}">{{ text }}</span>{% endmacro %}
+{% macro state_badge(state) %}{{ badge(STATE_NAMES.get(state, state), state_tones.get(state, "muted")) }}{% endmacro %}
+{% macro part(name, n, tone="") %}<span{% if tone and n %} class="{{ tone }}"{% endif %}>{{ name }} <b>{{ n }}</b></span>{% endmacro %}
+{% macro empty_row(columns, text) %}<tr><td colspan="{{ columns }}" class="empty">{{ text }}</td></tr>{% endmacro %}
+{# 증거 번호는 목록 순서로 매기고, 증거 타임라인에서는 시각 순서로 다시 세운다 #}
+{% set numbered = [] %}
+{% for item in data.evidence %}{% set _ = numbered.append((loop.index, item)) %}{% endfor %}
+{% set dated = numbered|selectattr("1.modified_at")|sort(attribute="1.modified_at") %}
+{% set undated = numbered|rejectattr("1.modified_at")|list %}
+{% set acts = {} %}
+{% for a in data.actions %}{% set _ = acts.update({a.action_id: a}) %}{% endfor %}
+{% set released = data.actions|selectattr("release_path")|list %}
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}</title>
+<style>
+{% include "report.css" %}
+</style>
+</head>
+<body>
+<main class="paper">
+  <header class="doc-head">
+    <h1>{{ title }}</h1>
+    <div class="right">실행 #{{ run.run_id }} · {{ run.name }}<br>보고서 생성 {{ data.generated_at|when }}<br>한국 표준시(KST, +09:00)</div>
+  </header>
+
+  {% if mode == "observe" %}
+  <p class="banner warn">이 실행에는 관찰 모드(<code>would_act</code>) 기록만 있습니다. 2차 대응 결과를 출력하려면 <code>--run</code>으로 대응 모드 실행 번호를 지정하세요.</p>
+  {% endif %}
+  {% if evidence_bad %}
+  <p class="banner danger">증거 해시 확인에서 불일치 또는 파일 누락이 {{ evidence_bad }}건 발견되었습니다. 아래 증거 상세에서 확인하세요.</p>
+  {% endif %}
+  {% if data.undecided_count %}
+  <p class="banner warn">내보낸 DB에 아직 판단하지 않은 경보가 {{ data.undecided_count }}건 남아 있습니다.</p>
+  {% endif %}
+
+  {# XSOAR의 칸 순서: 유형·심각도·발생 / 종료·걸린 시간·종료 이유 / 가장 이른 증거·가장 최근 증거 / 플레이북 #}
+  <dl class="facts">
+    <div><dt>탐지 유형</dt><dd>{% for kind in rules|map(attribute="kind")|reject("equalto", "screen_release")|unique %}{{ KIND_NAMES.get(kind, kind) }}{{ "" if loop.last else ", " }}{% else %}-{% endfor %}</dd></div>
+    <div><dt>모드</dt><dd>{{ {"observe": "관찰", "respond": "대응"}.get(mode, "알 수 없음") }}</dd></div>
+    <div><dt>실행 시작</dt><dd>{{ run.started_at|when }}</dd></div>
+
+    <div>
+      <dt>차단 · 정지 조치</dt><dd>{{ real_total }}건</dd>
+      <dd class="parts">
+        {%- if real_total %}{{ part("유지", states.active) }}{{ part("풀림", states.released) }}{% endif %}
+        {%- if pending %}{{ part("진행 중", pending) }}{% endif %}
+        {%- if states.failed %}{{ part("실패", states.failed, "txt-danger") }}{% endif %}
+        {%- if states.unknown %}{{ part("불명", states.unknown, "txt-danger") }}{% endif %}
+        {%- if would_total %}{{ part("미실행(별도)" if real_total else "미실행", would_total, "txt-warn") }}{% endif %}</dd>
+    </div>
+    <div>
+      <dt>탐지부터 확인까지 평균</dt>
+      {% if timing %}
+      <dd>{{ timing.detect_avg|seconds }}</dd><dd class="parts">{{ part("최소", timing.detect_min|seconds) }}{{ part("최대", timing.detect_max|seconds) }}</dd>
+      {% else %}
+      <dd>-</dd>
+      {% endif %}
+    </div>
+    <div>
+      <dt>조치를 푼 방법</dt>
+      {% for path, items in released|groupby("release_path") %}
+      <dd class="line">{{ RELEASE_PATH_NAMES.get(path, path) }} {{ items|length }}건</dd>
+      {% else %}
+      <dd>-</dd>
+      {% endfor %}
+    </div>
+
+    <div><dt>가장 이른 증거 (파일 수정 시각)</dt><dd>{{ dated[0][1].modified_at|when if dated else "-" }}</dd></div>
+    <div><dt>가장 최근 증거 (파일 수정 시각)</dt><dd>{{ dated[-1][1].modified_at|when if dated else "-" }}</dd></div>
+
+    <div class="full"><dt>적용 정책</dt><dd>{{ data.policies|join(", ") or "-" }}</dd></div>
+  </dl>
+
+  <section>
+    <h2>실행 결과</h2>
+    <dl class="pairs">
+      <dt>탐지 · 판단 경보</dt><dd><b>{{ data.decisions|length }}건</b>{{ part("조치", outcomes.act) }}{% if outcomes.would_act %}{{ part("미실행", outcomes.would_act, "txt-warn") }}{% endif %}{{ part("알림", outcomes.notify) }}{{ part("기록", outcomes.record) }}</dd>
+      <dt>조치 대상</dt><dd>
+        {%- if real_total or not would_total %}<b>{{ real_total }}건</b>{{ part("IP 차단", real_ip) }}{{ part("계정 정지", real_account) }}
+        {%- else %}<b>미실행 {{ would_total }}건</b>{{ part("IP 차단", would_ip) }}{{ part("계정 정지", would_account) }}{% endif %}</dd>
+      <dt>관제 방 알림</dt><dd><b>{{ data.notices|length }}건</b>{{ part("전송 완료", notices_sent) }}{{ part("생략", notices_skipped) }}{{ part("미전송", notices_unsent, "txt-danger") }}</dd>
+      <dt>증거 파일</dt><dd><b>{{ data.evidence|length }}건</b>{{ part("해시 일치", evidence_counts.verified) }}{{ part("직접 계산", evidence_counts.computed) }}{% if evidence_counts.hash_only %}{{ part("해시만 기재", evidence_counts.hash_only) }}{% endif %}{{ part("불일치·누락", evidence_bad, "txt-danger") }}</dd>
+    </dl>
+    <h3>룰별 탐지 현황</h3>
+<div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>룰 ID</th><th>설명</th><th>갈래</th><th class="num">합계</th><th class="num">조치</th>{% if outcomes.would_act %}<th class="num">미실행</th>{% endif %}<th class="num">알림</th><th class="num">기록</th></tr>
+        </thead>
+        <tbody>
+          {% for rule in rules %}
+          <tr>
+            <td><code>{{ rule.rule_id }}</code></td>
+            <td>{{ RULE_NAMES.get(rule.rule_id) }}</td>
+            <td>{{ KIND_NAMES.get(rule.kind, rule.kind) }}</td>
+            <td class="num">{{ rule.total }}</td>
+            <td class="num">{{ rule.outcomes.act }}</td>
+            {% if outcomes.would_act %}
+            <td class="num">{{ rule.outcomes.would_act }}</td>
+            {% endif %}
+            <td class="num">{{ rule.outcomes.notify }}</td>
+            <td class="num">{{ rule.outcomes.record }}</td>
+          </tr>
+          {% else %}
+          {{ empty_row(7, "이 실행에 기록된 탐지 경보가 없습니다.") }}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>대응 타임라인</h2>
+    <ol class="log">
+      {% for t in data.timeline %}
+      {% set a = acts.get(t.action_id) %}
+      <li><time>{{ t.at|when }}</time><div>
+        {%- if t.action_id is not none %}<code>A-{{ t.action_id }}</code> {% if a %}{{ TARGET_NAMES.get(a.target_type, a.target_type) }} <code>{{ a.target_value }}</code>: {% endif %}{% endif %}
+        {%- if t.from_state %}{{ STATE_NAMES.get(t.from_state, t.from_state) }} → {% endif %}<b>{{ TIMELINE_NAMES.get(t.what, t.what) }}</b>
+        {%- if t.detail and t.detail != "-" %} <span class="soft">{{ t.detail }}</span>{% endif %}</div></li>
+      {% else %}
+      <li class="empty">타임라인 기록이 없습니다.</li>
+      {% endfor %}
+    </ol>
+  </section>
+
+  <section>
+    <h2>탐지 지표</h2>
+    <div class="table-wrap">
+      <table class="wide">
+        <thead>
+          <tr><th>값</th><th>처리 결과</th><th>종류</th><th>출처 룰</th><th class="num">건수</th><th>처음 탐지 (KST)</th><th>마지막 탐지 (KST)</th></tr>
+        </thead>
+        <tbody>
+          {% for item in iocs %}
+          <tr>
+            <td><code>{{ item.target_value }}</code></td>
+            {% if item.actions %}
+            <td>
+              <div class="stack">
+                {% for a in item.actions %}
+                <div>{{ state_badge(a.state) }} <code>A-{{ a.action_id }}</code></div>
+                {% endfor %}
+              </div>
+            </td>
+            {% else %}
+            <td>{{ badge(OUTCOME_NAMES.get(item.last_outcome, item.last_outcome), "muted") }} <span class="soft">{{ REASON_NAMES.get(item.last_reason, item.last_reason) }}</span></td>
+            {% endif %}
+            <td>{{ TARGET_TYPE_NAMES.get(item.target_type, item.target_type) }}</td>
+            <td>{% for rule_id in item.rules|sort %}<code>{{ rule_id }}</code>{{ "" if loop.last else " " }}{% else %}-{% endfor %}</td>
+            <td class="num">{{ item.count }}</td>
+            <td class="mono">{{ item.first_at|when }}</td>
+            <td class="mono">{{ item.last_at|when }}</td>
+          </tr>
+          {% else %}
+          {{ empty_row(7, "기록된 탐지 대상(IP·계정)이 없습니다.") }}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <h3>값 추출 문제 경보</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>경보 ID</th><th>룰</th><th>시각 (KST)</th><th>문제 내용</th></tr></thead>
+        <tbody>
+          {% for d in data.decisions if d.problem %}
+          <tr>
+            <td><code>{{ d.alert_id }}</code></td>
+            <td><code>{{ d.rule_id }}</code></td>
+            <td class="mono">{{ (d.alerted_at or d.received_at)|when }}</td>
+            <td>{{ d.problem }}</td>
+          </tr>
+          {% else %}
+          {{ empty_row(4, "값 추출에 문제가 난 경보가 없습니다.") }}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="acts">
+    <h2>{{ "미실행 내역 (관찰 모드)" if mode == "observe" else "대응 조치와 해제" }}</h2>
+    {% if would_total or timing %}
+    <div class="summary-strip">
+      {% if would_total %}
+      <span>실제 조치 <strong>{{ real_total }}건</strong></span>
+      <span>미실행 <strong>{{ would_total }}건</strong> (IP {{ would_ip }} · 계정 {{ would_account }})</span>
+      {% endif %}
+      {% if timing %}
+      <span>탐지→확인 평균 <strong>{{ timing.detect_avg|seconds }}</strong></span>
+      <span>최소 <strong>{{ timing.detect_min|seconds }}</strong></span>
+      <span>최대 <strong>{{ timing.detect_max|seconds }}</strong></span>
+      <span>판단→확인 평균 <strong>{{ timing.plan_avg|seconds }}</strong></span>
+      {% endif %}
+    </div>
+    {% endif %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>조치 ID</th><th>구분</th><th>대상</th><th>상태</th><th class="num">규칙</th>
+            <th>첫 경보 / 확인 시각</th><th>소요 시간</th><th>해제 내역</th><th>비고</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in data.actions %}
+          <tr>
+            <td><code>A-{{ a.action_id }}</code></td>
+            <td>{{ TARGET_NAMES.get(a.target_type, a.target_type) }}</td>
+            <td><code>{{ a.target_value }}</code></td>
+            <td>{{ state_badge(a.state) }}</td>
+            <td class="num">{{ a.rule_number }}</td>
+            <td class="mono">{{ a.first_alert_at|when }}<div class="sub">
+              {%- if a.confirmed_at %}확인: {{ a.confirmed_at|when }}
+              {%- elif a.requested_at %}요청: {{ a.requested_at|when }}
+              {%- else %}판단: {{ a.planned_at|when }}
+              {%- endif %}</div></td>
+            <td><strong>{{ duration(a.first_alert_at, a.confirmed_at) }}</strong><div class="sub">
+              {%- if a.target_type == "account" and a.effect_at %}세션 종료: {{ a.effect_at|when }}
+              {%- else %}판단→확인: {{ duration(a.planned_at, a.confirmed_at) }}
+              {%- endif %}</div></td>
+            {% if a.released_at %}
+            <td>
+              <span class="mono">{{ a.released_at|when }}</span>
+              <div class="sub">{{ RELEASE_PATH_NAMES.get(a.release_path, a.release_path) }}{% if a.released_by %} · {{ a.released_by }}{% endif %}</div>
+              {% if a.release_reason %}
+              <div class="sub">이유: {{ a.release_reason }}</div>
+              {% endif %}
+            </td>
+            {% else %}
+            <td>-</td>
+            {% endif %}
+            <td>{{ action_notes(a)|join(" / ") }}</td>
+          </tr>
+          {% else %}
+          {{ empty_row(9, "이 실행에 기록된 미실행 조치가 없습니다." if mode == "observe" else "이 실행에 기록된 차단·정지 조치가 없습니다.") }}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <h3>{{ "미실행으로 남긴 이유" if mode == "observe" else "조치한 이유" }}</h3>
+    <div class="table-wrap narrow">
+      <table>
+        <thead>
+          <tr><th>처리</th><th>이유 코드</th><th>설명</th><th class="num">건수</th></tr>
+        </thead>
+        <tbody>
+          {% for row in reasons if row.outcome in ("act", "would_act") %}
+          <tr>
+            <td>{{ OUTCOME_NAMES.get(row.outcome, row.outcome) }}</td>
+            <td><code>{{ row.reason }}</code></td>
+            <td>{{ REASON_NAMES.get(row.reason) }}</td>
+            <td class="num">{{ row.total }}</td>
+          </tr>
+          {% else %}
+          {{ empty_row(4, "조치로 판단한 경보가 없습니다.") }}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>관제 기록</h2>
+    <h3>관제 방 알림</h3>
+    <ol class="log">
+      {% for n in data.notices %}
+      <li><time>{{ n.created_at|when }}</time><div>{{ n.body }}
+        <div class="sub">
+          {%- if n.sent_at %}{{ badge("전송 완료", "ok") }} {{ n.sent_at|when }}{% if n.message_id is not none %} (#{{ n.message_id }}){% endif %}
+          {%- elif n.skipped %}{{ badge("생략", "muted") }} {{ n.skipped }}
+          {%- else %}{{ badge("미전송", "warn") }}
+          {%- endif %} · 이유 <code>{{ n.reason }}</code>{% if n.target_value %} · 대상 <code>{{ n.target_value }}</code>{% endif %}</div></div></li>
+      {% else %}
+      <li class="empty">기록된 알림이 없습니다.</li>
+      {% endfor %}
+    </ol>
+    <h3>수동 해제와 외부 변경</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>시각 (KST)</th><th>경로</th><th>조치 ID</th><th>대상</th><th>푼 사람</th><th>이유</th><th>비고</th></tr>
+        </thead>
+        <tbody>
+          {% for m in manual_items %}
+          <tr>
+            <td class="mono">{{ m.at|when }}</td>
+            <td>{{ badge(m.kind, m.tone) }}</td>
+            <td>{% if m.ref != "-" %}<code>{{ m.ref }}</code>{% else %}-{% endif %}</td>
+            <td><code>{{ m.target }}</code></td>
+            <td>{{ m.actor }}</td>
+            <td>{{ m.reason }}</td>
+            <td>{{ m.note }}</td>
+          </tr>
+          {% else %}
+          {{ empty_row(7, "이 실행에 기록된 수동 해제 이력이 없습니다.") }}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>증거 타임라인</h2>
+    <p class="hint">파일을 마지막으로 고친 시각 순서입니다. 수집한 시각이 아닙니다.</p>
+    <div class="table-wrap">
+      <table class="celled">
+        <thead>
+          <tr><th>수정 시각 (KST)</th><th>설명</th><th>해시 확인</th><th class="num">번호</th></tr>
+        </thead>
+        <tbody>
+          {% for no, item in dated + undated %}
+          <tr>
+            <td class="mono">{{ item.modified_at|when }}</td>
+            <td>{{ item.category }}: <code>{{ item.name }}</code></td>
+            <td>{{ badge(*evidence_badges.get(item.status, (item.status, "muted"))) }}</td>
+            <td class="num">E-{{ no }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  <section>
+    <h2>증거 상세</h2>
+    <div class="evidence-list">
+      {% for no, item in numbered %}
+      <article>
+        <h3>E-{{ no }} <code>{{ item.name }}</code> {{ badge(*evidence_badges.get(item.status, (item.status, "muted"))) }}</h3>
+        <div class="sub">{{ item.category }} · {{ item.size|bytes }} · {{ item.note }}</div>
+        {% if item.status == "mismatch" %}
+        <div class="hash">실제 SHA-256: <code>{{ item.sha256 }}</code></div>
+        <div class="hash bad">기재 SHA-256: <code>{{ item.expected_sha256 }}</code></div>
+        {% elif item.sha256 %}
+        <div class="hash">SHA-256: <code>{{ item.sha256 }}</code></div>
+        {% else %}
+        <div class="hash">기재 SHA-256: <code>{{ item.expected_sha256 }}</code></div>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section>
+    <h2>조치하지 않은 경보</h2>
+    <p class="hint">차단이나 정지를 하지 않고 알림만 보내거나 기록만 남긴 이유입니다.</p>
+    <div class="table-wrap narrow">
+      <table>
+        <thead>
+          <tr><th>처리</th><th>이유 코드</th><th>설명</th><th class="num">건수</th></tr>
+        </thead>
+        <tbody>
+          {% for row in reasons if row.outcome not in ("act", "would_act") %}
+          <tr>
+            <td>{{ OUTCOME_NAMES.get(row.outcome, row.outcome) }}</td>
+            <td><code>{{ row.reason }}</code></td>
+            <td>{{ REASON_NAMES.get(row.reason) }}</td>
+            <td class="num">{{ row.total }}</td>
+          </tr>
+          {% else %}
+          {{ empty_row(4, "조치하지 않고 넘긴 경보가 없습니다.") }}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>참여자</h2>
+    <p class="hint">차단이나 정지를 직접 푼 사람만 기록에 남습니다.</p>
+    <div class="table-wrap narrow">
+      <table>
+        <thead>
+          <tr><th>이름</th><th>한 일</th><th>조치 ID</th><th class="num">건수</th></tr>
+        </thead>
+        <tbody>
+          {% for actor, items in manual_items|rejectattr("actor", "equalto", "-")|groupby("actor") %}
+          <tr>
+            <td>{{ actor }}</td>
+            <td>{{ items|map(attribute="kind")|unique|join(", ") }}</td>
+            <td>{% for m in items %}<code>{{ m.ref }}</code>{{ "" if loop.last else " " }}{% endfor %}</td>
+            <td class="num">{{ items|length }}</td>
+          </tr>
+          {% else %}
+          {{ empty_row(4, "직접 해제한 사람이 없습니다.") }}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+</body>
+</html>

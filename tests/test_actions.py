@@ -346,7 +346,7 @@ class ActTest(ActBase):
         self.assertEqual({a["state"] for a in self.rows("actions")}, {"active"})  # 정지는 풀리지 않는다
 
     def test_observed_accounts_do_not_use_up_the_limit(self):
-        """같은 실행에서 관찰 모드로 적은 "했을 것"은 대응 모드로 바꾼 뒤의 상한에 세지 않는다."""
+        """같은 실행에서 관찰 모드로 적은 "미실행"은 대응 모드로 바꾼 뒤의 상한에 세지 않는다."""
         for user in ("user1", "user2", "user3"):
             self.put_action("would_act", user, "account")
         self.assertEqual(self.suspend("user4"), ("act", "rule"))

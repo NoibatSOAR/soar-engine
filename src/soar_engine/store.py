@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS actions (
     release_reason TEXT,
     release_accepted_at TEXT,                         -- 모듈이 풀었다고 답한 시각. NULL이면 다른 사람이 풀었을 수 있다
     error          TEXT,
-    acl_id         TEXT,                              -- IP를 막은 네트워크 ACL. 계정이거나 "했을 것"이면 NULL
+    acl_id         TEXT,                              -- IP를 막은 네트워크 ACL. 계정이거나 "미실행"이면 NULL
     region         TEXT                               -- 그 ACL이 있는 AWS 리전
 )
 """,
@@ -371,7 +371,7 @@ class Store:
         )
 
     def would_action(self, run_id: int, target_type: str, target: str) -> dict | None:
-        """이 실행에서 이 대상에 마지막으로 적은 "했을 것"."""
+        """이 실행에서 이 대상에 마지막으로 적은 "미실행"."""
         return self._row(
             "SELECT * FROM actions WHERE run_id = ? AND target_type = ? AND target_value = ? AND state = 'would_act'"
             " ORDER BY action_id DESC LIMIT 1",
@@ -413,7 +413,7 @@ class Store:
         """지금 걸려 있는 IP 차단 수. 실행이 바뀌어도 이어서 센다.
 
         acl은 (네트워크 ACL, 리전)이다. 주면 다른 ACL에 막은 것은 빼고, 어디에 막았는지 모르는 것은 센다.
-        run_id를 주면 그 실행에서 since보다 뒤에 적은 "했을 것"도 센다. 그보다 먼저 적은 것은 지금쯤 풀렸을 것이다.
+        run_id를 주면 그 실행에서 since보다 뒤에 적은 "미실행"도 센다. 그보다 먼저 적은 것은 지금쯤 풀렸을 것이다.
         """
         return self.db.execute(
             "SELECT count(DISTINCT target_value) FROM actions WHERE target_type = 'ip'"

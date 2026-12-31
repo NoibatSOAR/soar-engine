@@ -82,7 +82,7 @@ class Facts:
     requests: list[tuple[str, str, str]] = field(default_factory=list)  # 이 주소의 가까운 웹 공격 요청. requests_near의 답
     open: dict | None = None  # 이 대상에 걸려 있는 조치
     closed_unseen: dict | None = None  # 이 화면 해제로 풀린 것을 모르는 채 닫은 조치
-    would: dict | None = None  # 관찰 모드에서 이 실행에 "했을 것"으로 적은 조치
+    would: dict | None = None  # 관찰 모드에서 이 실행에 "미실행"으로 적은 조치
     blocked_ips: int = 0
     suspended: frozenset[str] = frozenset()  # 최근에(policy.suspend_window) 정지한 계정들
 
@@ -156,7 +156,7 @@ def judge(event: dict, policy: Policy, facts: Facts, now: datetime) -> Verdict:
         outcome, detail = _already(facts.open, policy, at, now)
         return Verdict(outcome, "already", detail, closing=facts.open, **evidence)
     if facts.would:
-        return Verdict("record", "already", f"A-{facts.would['action_id']} 했을 것", **evidence)
+        return Verdict("record", "already", f"A-{facts.would['action_id']} 미실행", **evidence)
     if event["target_type"] == "ip" and facts.blocked_ips >= policy.ip_max_active:
         return Verdict("notify", "limit", f"동시에 차단한 주소 {facts.blocked_ips}개", **evidence)
     if event["target_type"] == "account" and target not in facts.suspended:

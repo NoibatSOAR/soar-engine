@@ -12,7 +12,7 @@ from pathlib import Path
 from soar_engine.ingest import KINDS
 from soar_engine.msgacct import NAME
 
-MODES = ("observe", "respond")  # 관찰은 "했을 것"만 적고, 대응은 실제로 조치한다
+MODES = ("observe", "respond")  # 관찰은 "미실행"으로 적기만 하고, 대응은 실제로 조치한다
 NO_ACCOUNT_RULE = "102001"  # 로그인하지 않은 접속. 정지할 계정이 없어 알림만 할 수 있다
 
 # 문서에 쓰라고 정해 둔 주소. 대응 모드의 예외 주소에 있으면 예시 파일을 그대로 쓴 것이다
