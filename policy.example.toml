@@ -6,7 +6,7 @@
 name = "웹 공격 대응"
 version = "example"
 
-# observe: 조치하지 않고 "했을 것"만 적는다. 밖으로 아무 요청도 보내지 않는다
+# observe: 조치하지 않고 "미실행"으로 적기만 한다. 밖으로 아무 요청도 보내지 않는다
 # respond: 실제로 막고 정지한다
 mode = "observe"
 

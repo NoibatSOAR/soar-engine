@@ -19,7 +19,7 @@ from soar_engine.store import AT_SQL, COLUMNS, KST, OBSERVING, OPEN, Store, is_o
 DB_ENV, POLICY_ENV = "SOAR_ENGINE_DB", "SOAR_ENGINE_POLICY"
 
 STATES = {
-    "would_act": "했을 것",
+    "would_act": "미실행",
     "planned": "예정",
     "requested": "요청함",
     "active": "조치됨",
@@ -108,7 +108,7 @@ def _replay(args: argparse.Namespace) -> None:
             ("룰", "처리", "이유", "건수"), [(*key, n) for key, n in sorted(done.items())]
         )  # fmt: skip
         acts = store._rows("SELECT * FROM actions ORDER BY action_id")
-        print(f"\n했을 것 {len(acts)}건")
+        print(f"\n미실행 {len(acts)}건")
         if acts:
             print_table(
                 ("조치", "대상", "첫 공격", "판단"),
@@ -334,7 +334,7 @@ def _report(args: argparse.Namespace) -> None:
     tail = f" (무결성 이상 {bad}건)" if bad else ""
     real = sum(1 for a in data.actions if a["state"] != "would_act")
     would = len(data.actions) - real
-    would_part = f", 했을 것 {would}건" if would else ""
+    would_part = f", 미실행 {would}건" if would else ""
     print(
         f"{args.out}\n"
         f"실행 {data.run['run_id']}. {data.run['name']} — "
@@ -381,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
     db_option(c)
     c.add_argument("--policy", type=Path, default=os.environ.get(POLICY_ENV), help="실제 상태를 읽을 때 쓰는 정책 파일")
     c.add_argument("--check", action="store_true", help="조치됨도 모두 실제 상태와 대조한다. 메신저 서버에 조회 기록이 남는다")
-    c.add_argument("--all", action="store_true", help="끝난 조치와 '했을 것'도 보여 준다")
+    c.add_argument("--all", action="store_true", help="끝난 조치와 '미실행'도 보여 준다")
     c.set_defaults(run=_status)
 
     c = sub.add_parser("release", help="걸려 있는 IP 차단이나 계정 정지를 푼다")

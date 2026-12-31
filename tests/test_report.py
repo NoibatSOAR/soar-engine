@@ -2,7 +2,10 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -207,7 +210,7 @@ class ReportTest(unittest.TestCase):
 
         html_text = self.out.read_text(encoding="utf-8")
         self.assertIn("2차 테스트", html_text)
-        self.assertIn("대응 모드 보고서", html_text)
+        self.assertIn("<dt>모드</dt><dd>대응</dd>", html_text)
         self.assertNotIn("1차 테스트", html_text)
         self.assertIn("198.51.100.10", html_text)
         self.assertIn("user2", html_text)
@@ -217,11 +220,14 @@ class ReportTest(unittest.TestCase):
         self.assertIn("시간 만료(자동)", html_text)
         self.assertIn("ACL: acl-0123456789abcdef0 (ap-northeast-2)", html_text)
         self.assertIn("2.1, 2.2, 2.3", html_text)
-        self.assertIn("평균 대응 시간", html_text)
-        self.assertIn("tab-overview", html_text)
-        self.assertIn("tab-ioc", html_text)
-        self.assertIn("tab-manual", html_text)
-        self.assertIn("tab-all", html_text)
+        self.assertIn("탐지→확인 평균", html_text)
+        self.assertIn("<dt>적용 정책</dt><dd>v2 (def456)</dd>", html_text)
+        # 탭 없이 한 페이지에 정해진 순서로 이어져야 한다
+        self.assertEqual(re.findall(r"<h2>(.*?)</h2>", html_text), [
+            "실행 결과", "대응 타임라인", "탐지 지표", "대응 조치와 해제", "관제 기록",
+            "증거 타임라인", "증거 상세", "조치하지 않은 경보", "참여자",
+        ])
+        self.assertNotIn("<input", html_text)
         self.assertNotIn("<script", html_text)
         self.assertIn("(#42)", html_text)
         self.assertIn("일치", html_text)
@@ -231,23 +237,23 @@ class ReportTest(unittest.TestCase):
         code, stdout, stderr = self._ctl("report", "--from", self.copy, "--out", self.out, "--run", "1")
         self.assertEqual((code, stderr), (0, ""))
         self.assertIn("실행 1. 1차 테스트", stdout)
-        self.assertIn("판단 1건, 조치 0건, 했을 것 1건", stdout)
+        self.assertIn("판단 1건, 조치 0건, 미실행 1건", stdout)
         html_text = self.out.read_text(encoding="utf-8")
-        self.assertIn("관찰 모드 기록", html_text)
+        self.assertIn("<dt>모드</dt><dd>관찰</dd>", html_text)
+        self.assertIn("기록만 있습니다", html_text)
         self.assertIn("user1", html_text)
         self.assertNotIn("198.51.100.10", html_text)
-        # 관찰 모드에서는 실제 차단·정지 조치가 0건으로 보이고 '했을 것'으로 따로 세어져야 한다
-        self.assertIn('<div class="label">차단 · 정지 조치</div>\n            <div class="value neutral">0<span class="unit">건</span></div>', html_text)
-        self.assertIn("했을 것 1</span>", html_text)
-        self.assertIn("<span>IP 0</span><span>계정 1</span>", html_text)
-        self.assertNotIn("<span>IP 차단", html_text)
-        self.assertIn('<th class="num">했을 것</th>', html_text)
-        self.assertIn('했을 것 <span class="cnt">1</span>', html_text)
-        self.assertIn("<h2>3. 했을 것 내역 (관찰 모드)</h2>", html_text)
+        # 관찰 모드에서는 실제 차단·정지 조치가 0건으로 보이고 '미실행'으로 따로 세어져야 한다
+        self.assertIn("<dt>차단 · 정지 조치</dt><dd>0건</dd>", html_text)
+        self.assertIn('<span class="txt-warn">미실행 <b>1</b></span>', html_text)
+        self.assertIn("<b>미실행 1건</b><span>IP 차단 <b>0</b></span><span>계정 정지 <b>1</b></span>", html_text)
+        self.assertNotIn("<span>유지 <b>", html_text)
+        self.assertIn('<th class="num">미실행</th>', html_text)
+        self.assertIn("<h2>미실행 내역 (관찰 모드)</h2>", html_text)
         self.assertIn("실제 조치 <strong>0건</strong>", html_text)
 
     def test_mixed_run_counts_would_act_separately_and_print_css_avoids_clipping(self):
-        # 같은 실행 안에 관찰 모드 '했을 것' 1건과 실제 조치 2건이 섞인 경우
+        # 같은 실행 안에 관찰 모드 '미실행' 1건과 실제 조치 2건이 섞인 경우
         db = sqlite3.connect(self.copy)
         db.execute(
             "INSERT INTO events (alert_id, rule_id, kind, target_type, target_value,"
@@ -270,20 +276,32 @@ class ReportTest(unittest.TestCase):
 
         code, stdout, stderr = self._ctl("report", "--from", self.copy, "--out", self.out)
         self.assertEqual((code, stderr), (0, ""))
-        self.assertIn("조치 2건, 했을 것 1건", stdout)
+        self.assertIn("조치 2건, 미실행 1건", stdout)
         html_text = self.out.read_text(encoding="utf-8")
-        self.assertIn('<div class="value danger">2<span class="unit">건</span></div>', html_text)
-        self.assertIn("했을 것 1</span>", html_text)
-        self.assertIn('차단·정지 조치 <span class="cnt">2</span><span class="cnt warn">+1</span>', html_text)
+        self.assertIn("<dt>차단 · 정지 조치</dt><dd>2건</dd>", html_text)
+        self.assertIn('<span class="txt-warn">미실행(별도) <b>1</b></span>', html_text)
         self.assertIn("실제 조치 <strong>2건</strong>", html_text)
-        self.assertIn("했을 것 <strong>1건</strong> (IP 0 · 계정 1)", html_text)
-        self.assertIn('<th class="num">했을 것</th>', html_text)
+        self.assertIn("미실행 <strong>1건</strong> (IP 0 · 계정 1)", html_text)
+        self.assertIn('<th class="num">미실행</th>', html_text)
 
         # 인쇄(PDF 저장) 시 표가 잘리지 않도록 @media print 규칙이 들어 있는지 확인
         print_css = html_text.split("@media print", 1)[1].split("</style>", 1)[0]
         self.assertIn(".table-wrap { overflow: visible; }", print_css)
         self.assertIn("white-space: normal;", print_css)
         self.assertIn("font-size: 10px;", print_css)
+
+    def test_unfinished_actions_are_counted_in_overview(self):
+        # 해제를 요청했지만 아직 확인하지 못한 조치도 개요에서 빠지지 않아야 한다
+        db = sqlite3.connect(self.copy)
+        db.execute(
+            "UPDATE actions SET state = 'releasing', released_at = NULL WHERE action_id ="
+            " (SELECT min(action_id) FROM actions WHERE run_id = 2)"
+        )
+        db.commit()
+        db.close()
+        code, _, stderr = self._ctl("report", "--from", self.copy, "--out", self.out)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("<span>진행 중 <b>1</b></span>", self.out.read_text(encoding="utf-8"))
 
     def test_evidence_directory_manifest_and_single_file(self):
         ev_dir = self.dir / "evidence"
@@ -371,7 +389,19 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((code, stderr), (0, ""))
         html_text = self.out.read_text(encoding="utf-8")
         self.assertNotIn("<script>", html_text)
-        self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", html_text)
+        self.assertIn("&lt;script&gt;alert(&#34;xss&#34;)&lt;/script&gt;", html_text)
+
+    def test_without_jinja2_only_the_report_fails(self):
+        """Jinja2가 없어도 noibatctl은 켜지고, 보고서만 이유를 적고 끝난다."""
+        code = "import sys; sys.modules['jinja2'] = None; from soar_engine import cli; sys.exit(cli.main(sys.argv[1:]))"
+        done = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", code, "report", "--from", self.copy, "--out", self.out],
+            capture_output=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("보고서를 만들려면 Jinja2가 있어야 함", done.stderr)
+        self.assertFalse(self.out.exists())
 
     def test_reads_legacy_db_without_new_notice_columns(self):
         legacy = self.dir / "legacy.db"
@@ -428,10 +458,9 @@ class ReportTest(unittest.TestCase):
         out3 = self.dir / "r3.html"
         out4 = self.dir / "r4.html"
         self.assertEqual(self._ctl("report", "--from", self.copy, "--out", out3, "--run", "3")[0], 0)
-        self.assertIn("관찰 모드 기록", out3.read_text(encoding="utf-8"))
+        self.assertIn("<dt>모드</dt><dd>관찰</dd>", out3.read_text(encoding="utf-8"))
         self.assertEqual(self._ctl("report", "--from", self.copy, "--out", out4, "--run", "4")[0], 0)
-        self.assertIn("대응 기록 보고서", out4.read_text(encoding="utf-8"))
-        self.assertNotIn("대응 모드 보고서", out4.read_text(encoding="utf-8"))
+        self.assertIn("<dt>모드</dt><dd>알 수 없음</dd>", out4.read_text(encoding="utf-8"))
 
     def test_manual_intervention_tab_includes_command_and_screen_releases(self):
         db = sqlite3.connect(self.copy)

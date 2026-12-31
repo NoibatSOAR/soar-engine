@@ -59,7 +59,7 @@ class ReplayTest(CommandBase):
         code, text, err = self.replay("--name", "1차")
         self.assertEqual((code, err), (0, ""))
         self.assertIn("경보 5건", text)
-        self.assertIn("했을 것 2건", text)
+        self.assertIn("미실행 2건", text)
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).digest(), before)
         self.assertEqual(sorted(p.name for p in self.dir.glob("copy*")), ["copy.db"])  # 원본 옆에 파일이 생기지 않는다
         self.assertEqual(sorted(p.name for p in self.dir.glob("out*")), ["out.db"])
@@ -125,7 +125,7 @@ class ReplayTest(CommandBase):
     def test_since(self):
         code, text, _ = self.replay("--since", "2026-01-05 10:00:30")
         self.assertEqual(code, 0)
-        self.assertIn("했을 것 1건", text)
+        self.assertIn("미실행 1건", text)
         self.assertRegex(text, r"100001 +record +stale +3")
 
     def test_refuses(self):
@@ -195,7 +195,7 @@ class LiveTest(CommandBase):
         self.assertNotIn("user2", out)
         everything = self.status("--all")
         self.assertRegex(everything, r"A-3 +user2 +실패 +- +- +429")
-        self.assertRegex(everything, r"A-4 +user3 +했을 것")
+        self.assertRegex(everything, r"A-4 +user3 +미실행")
 
     def test_status_says_what_is_in_another_acl(self):
         """지금 ACL에서 찾아보고 "풀려 있음"이라고 하지 않는다."""
