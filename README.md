@@ -17,7 +17,7 @@ soar-engine --inbox <경보 폴더> --db <DB 파일> --policy <정책 파일>
 
 - 0.5초마다 경보 폴더를 확인합니다. `Ctrl+C`나 SIGTERM으로 끝냅니다.
 - `--policy`를 빼면 경보를 받아 저장만 합니다. 저장된 경보는 나중에 판단할 수 있습니다.
-- `--policy <정책 파일> --check`는 정책 파일만 확인하고 끝냅니다. 틀리면 이유를 적고 종료 코드 2로 끝납니다.
+- `--policy <정책 파일> --check`는 정책 파일을 확인하고 끝냅니다. 대응 모드의 정책이면 메신저 토큰과 인증서 파일도 확인하고, IP 차단을 쓰면 AWS 자격 증명도 확인하므로 엔진과 같은 환경에서 실행합니다. 틀리면 이유를 적고 종료 코드 2로 끝납니다.
 - `--once`를 붙이면 지금 있는 파일만 처리하고 끝냅니다.
 - 설치하지 않고 돌리려면 `PYTHONPATH=src python -m soar_engine --inbox <경보 폴더> --db <DB 파일>`을 씁니다.
 
@@ -71,14 +71,14 @@ DB에 넣은 다음에 파일을 지웁니다. 도중에 꺼졌다 켜져도 경
 | 예외 주소나 예외 계정 | 알림 | `exempt` |
 | 이미 조치한 대상 | 조치를 다시 하려고 기다리는 중이거나 조치를 확인하기 전의 경보면 기록. 지금 설정과 다른 네트워크 ACL에 막은 IP면 알림. 그 밖의 경보면 실제 상태를 읽어 아직 걸려 있으면 알림, 풀려 있으면 조치 기록을 닫고 알림. 이 경보가 난 뒤에 이미 읽어서 걸려 있었거나 읽지 못했으면 다시 읽지 않음 | `already`, `still_after`, `released_outside`, `state_unreadable` |
 | 조치 수의 상한에 닿음(동시에 막은 IP 5개, 최근 15분에 정지한 계정 3개) | 알림 | `limit` |
-| 여기까지 통과 | 관찰 모드에서는 `actions`에 "미실행"으로 기록, 대응 모드에서는 조치 | `repeat`, `rule` |
+| 여기까지 통과 | 관찰 모드에서는 `actions`에 "미실행"으로 기록. 대응 모드에서는 실제 상태를 먼저 읽고 조치. 잠깐 읽지 못한 것이면 조치를 "예정"으로 남기고 다시 시도. 엔진 밖에서 이미 막혔거나 정지된 대상이면 기록만 하고, 그 밖에 읽거나 조치할 수 없으면 알림 | `repeat`, `rule`. 조치하지 않으면 `already_outside`, `lookup_failed`, `no_free_number`, `exempt`, `bad_target` |
 
 값을 못 뽑은 이유(`problem`)가 적힌 경보는 어디서 끝나든 알림을 남깁니다. 보낼 알림은 `notices` 테이블에 쌓이고, 대응 모드의 엔진이 관제 방으로 보냅니다(아래 "알림").
 
 ### 저장된 경보를 다시 판단하기
 
 ```
-noibatctl replay --from <DB 사본> --out <새 DB> --policy policy.toml --since "2026-01-05 10:00"
+noibatctl replay --from <DB 사본> --out <새 DB> --policy policy.toml --since "<YYYY-MM-DD HH:MM>"
 ```
 
 "지금"을 경보가 난 시각으로 두고 관찰 모드로 처음부터 판단합니다. 원본은 읽기만 하고, 결과는 새 파일에 씁니다. 정책 값을 바꿔 여러 번 돌려 볼 수 있습니다. 엔진이 쓰고 있는 DB는 받지 않으므로 `noibatctl export`로 만든 사본을 씁니다.
@@ -194,7 +194,7 @@ store.finish_release(a, sent, found)               # 바뀐 상태를 돌려주�
 ### 대응 기록 보고서 만들기
 
 ```
-noibatctl report --from engine-20260105-1500.db --out report.html --evidence ./evidence/
+noibatctl report --from <DB 사본> --out report.html --evidence ./evidence/
 ```
 
 - `noibatctl export`로 내보낸 DB 사본만 읽기 전용으로 엽니다. 원본 DB와 해시를 바꾸지 않습니다.
