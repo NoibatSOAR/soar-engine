@@ -44,7 +44,7 @@
 <main class="paper">
   <header class="doc-head">
     <h1>{{ title }}</h1>
-    <div class="right">실행 #{{ run.run_id }}<br>보고서 생성 {{ data.generated_at|when }}<br>한국 표준시(KST, +09:00)</div>
+    <div class="right">실행 #{{ run.run_id }} · {{ run.name }}<br>보고서 생성 {{ data.generated_at|when }}<br>한국 표준시(KST, +09:00)</div>
   </header>
 
   {% if mode == "observe" %}

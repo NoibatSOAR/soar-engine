@@ -5,12 +5,13 @@
 화면은 templates/report.html.j2와 report.css에 있다.
 """
 
+import codecs
 import hashlib
 import json
 import re
 import sqlite3
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -100,6 +101,10 @@ REASON_NAMES = {
     "no_time": "시각 없음",
     "unknown_rule": "모르는 룰",
     "state_unreadable": "상태 확인 못 함",
+    "already_outside": "이미 엔진 밖에서 조치됨",
+    "no_free_number": "쓸 수 있는 규칙 번호가 없어 막지 못함",
+    "lookup_failed": "지금 상태를 읽지 못해 조치하지 않음",
+    "problem": "경보에서 값을 뽑지 못했거나 믿기 어려움",
     "error": "처리 오류",
 }
 
@@ -281,29 +286,25 @@ def _load_notices(
 
 def collect_evidence(source: Path, evidence_paths: list[Path]) -> list[EvidenceItem]:
     """엔진 DB 사본과 수동 수집 증거 경로를 점검해 무결성 목록을 만든다."""
-    source_resolved = source.resolve()
-    db_item = _inspect_file(source, "엔진 DB", source.name)
-    extras: list[EvidenceItem] = []
-    seen_files: set[Path] = {source_resolved}
-
+    # 파일마다 한 줄. 같은 파일이 여러 해시 목록에 적혀 있으면 그 목록 모두와 대조한다
+    items: dict[object, EvidenceItem] = {source.resolve(): _inspect_file(source, "엔진 DB", source.name)}
     for path in evidence_paths:
         if not path.exists():
             raise ReportError(f"증거 경로가 없음: {path}")
         if path.is_dir():
-            db_item, found = _inspect_dir(path, source_resolved, db_item, seen_files)
-            extras.extend(found)
-        elif path.is_file():
-            if path.suffix.lower() == ".sha256":
-                db_item, found = _inspect_manifest(path, source_resolved, db_item, seen_files)
-                extras.extend(found)
-            else:
-                resolved = path.resolve()
-                if resolved not in seen_files:
-                    seen_files.add(resolved)
-                    extras.append(_inspect_file(path, "수동 증거", path.name))
-        else:
+            _inspect_dir(path, items)
+        elif not path.is_file():
             raise ReportError(f"일반 파일이나 폴더가 아님: {path}")
-    return [db_item, *extras]
+        elif _is_manifest(path):
+            _inspect_manifest(path, items)
+        elif path.resolve() not in items:
+            items[path.resolve()] = _inspect_file(path, "수동 증거", path.name)
+    return list(items.values())
+
+
+def _is_manifest(path: Path) -> bool:
+    """해시 목록 파일인지. 이름이 .sha256으로 끝나거나 SHA256SUMS이다."""
+    return path.suffix.lower() == ".sha256" or path.name.lower() == "sha256sums"
 
 
 def _sha256_file(path: Path) -> str:
@@ -315,10 +316,19 @@ def _mtime_kst(path: Path) -> str:
     return stamp(datetime.fromtimestamp(path.stat().st_mtime, KST))
 
 
+def _read_manifest(path: Path) -> str:
+    """해시 목록의 글자를 읽는다. Windows PowerShell의 >로 만든 파일은 UTF-16이다."""
+    raw = path.read_bytes()
+    try:
+        return raw.decode("utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ReportError(f"해시 파일을 읽을 수 없음(UTF-8이나 UTF-16으로 저장해야 함): {path}") from e
+
+
 def _parse_manifest(path: Path) -> list[tuple[str, str]]:
     """sha256sum 형식의 해시 목록 파일을 읽는다."""
     entries: list[tuple[str, str]] = []
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    for lineno, raw in enumerate(_read_manifest(path).splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -338,107 +348,75 @@ def _safe_child(base: Path, rel: str) -> Path:
     return target
 
 
+def _measure(path: Path, category: str, label: str, note: str) -> EvidenceItem:
+    """파일의 해시를 직접 계산한다. 아직 어떤 목록과도 대조하지 않은 상태이다."""
+    return EvidenceItem(category, label, path.stat().st_size, _mtime_kst(path), _sha256_file(path), None, "computed", note)
+
+
+def _compare(item: EvidenceItem, expected: str, manifest_name: str) -> EvidenceItem:
+    """해시 목록에 적힌 값과 대조한다. 목록이 여럿이면 하나만 어긋나도 불일치로 남긴다."""
+    same = item.sha256 == expected
+    if item.status == "mismatch" or (item.status == "verified" and same):
+        return item
+    status = "verified" if same else "mismatch"
+    return replace(item, expected_sha256=expected, status=status, note=f"{manifest_name} 대조")
+
+
 def _inspect_file(path: Path, category: str, label: str) -> EvidenceItem:
-    actual = _sha256_file(path)
-    size = path.stat().st_size
-    mtime = _mtime_kst(path)
+    item = _measure(path, category, label, "직접 계산")
     sidecar = path.with_name(path.name + ".sha256")
     if sidecar.is_file():
-        entries = _parse_manifest(sidecar)
-        expected = next((h for h, name in entries if Path(name).name == path.name), None)
+        expected = next((h for h, name in _parse_manifest(sidecar) if Path(name).name == path.name), None)
         if expected is not None:
-            status = "verified" if actual == expected else "mismatch"
-            note = f"{sidecar.name} 대조"
-            return EvidenceItem(category, label, size, mtime, actual, expected, status, note)
-    return EvidenceItem(category, label, size, mtime, actual, None, "computed", "직접 계산")
+            return _compare(item, expected, sidecar.name)
+    return item
 
 
-def _verify_db_item(db_item: EvidenceItem, expected: str, mf_name: str) -> EvidenceItem:
-    if db_item.status != "computed":
-        return db_item
-    status = "verified" if db_item.sha256 == expected else "mismatch"
-    return EvidenceItem(
-        db_item.category,
-        db_item.name,
-        db_item.size,
-        db_item.modified_at,
-        db_item.sha256,
-        expected,
-        status,
-        f"{mf_name} 대조",
-    )
-
-
-def _inspect_manifest(
-    manifest: Path, source_resolved: Path, db_item: EvidenceItem, seen_files: set[Path]
-) -> tuple[EvidenceItem, list[EvidenceItem]]:
+def _inspect_manifest(manifest: Path, items: dict[object, EvidenceItem]) -> None:
+    """해시 목록 하나에 적힌 파일을 점검한다. 파일이 옆에 없으면 해시만 적는다."""
     entries = _parse_manifest(manifest)
     if not entries:
         raise ReportError(f"해시 파일에 항목이 없음: {manifest}")
-    out: list[EvidenceItem] = []
     for expected, rel in entries:
         target = _safe_child(manifest.parent, rel)
-        if target == source_resolved:
-            db_item = _verify_db_item(db_item, expected, manifest.name)
+        if target == manifest.resolve():
+            continue  # 목록에 적힌 자기 해시는 목록을 다 쓰기 전의 값이라 맞을 수 없다
+        if not target.is_file():
+            note = f"{manifest.name} 기록(파일 미동봉)"
+            # 서로 다른 서버의 같은 이름일 수 있어 해시가 다르면 따로 적는다
+            items[target, expected] = EvidenceItem("수동 증거", rel, None, None, None, expected, "hash_only", note)
             continue
-        if target.is_file():
-            if target in seen_files:
-                continue
-            seen_files.add(target)
-            actual = _sha256_file(target)
-            status = "verified" if actual == expected else "mismatch"
-            note = f"{manifest.name} 대조"
-            out.append(EvidenceItem("수동 증거", rel, target.stat().st_size, _mtime_kst(target), actual, expected, status, note))
-        else:
-            out.append(EvidenceItem("수동 증거", rel, None, None, None, expected, "hash_only", f"{manifest.name} 기록(파일 미동봉)"))
-    return db_item, out
+        if target not in items:
+            items[target] = _measure(target, "수동 증거", rel, "직접 계산")
+        items[target] = _compare(items[target], expected, manifest.name)
 
 
-def _inspect_dir(
-    folder: Path, source_resolved: Path, db_item: EvidenceItem, seen_files: set[Path]
-) -> tuple[EvidenceItem, list[EvidenceItem]]:
+def _inspect_dir(folder: Path, items: dict[object, EvidenceItem]) -> None:
+    """폴더 안의 파일을 모두 점검하고, 폴더 안의 해시 목록과 대조한다."""
     root = folder.resolve()
-    manifests = sorted(p for p in root.rglob("*.sha256") if p.is_file())
-    expected_map: dict[str, tuple[str, str]] = {}
-    for mf in manifests:
-        mf_rel = mf.relative_to(root).as_posix()
+    files = sorted(p for p in root.rglob("*") if p.is_file())
+    manifests = {p for p in files if _is_manifest(p)}
+    listed: dict[Path, list[tuple[str, str]]] = {}
+    for mf in sorted(manifests):
         for digest, rel in _parse_manifest(mf):
             target = _safe_child(mf.parent, rel)
             if not target.is_relative_to(root):
                 raise ReportError(f"해시 파일 경로가 기준 폴더 밖을 가리킴: {rel}")
-            key = target.relative_to(root).as_posix()
-            expected_map[key] = (digest, mf_rel)
+            if target != mf.resolve():  # 자기 해시는 _inspect_manifest처럼 건너뛴다
+                listed.setdefault(target, []).append((digest, mf.relative_to(root).as_posix()))
 
-    manifest_set = set(manifests)
-    files = sorted(p for p in root.rglob("*") if p.is_file() and p not in manifest_set)
-    seen_rel: set[str] = set()
-    out: list[EvidenceItem] = []
     for f in files:
-        resolved = f.resolve()
-        rel = f.relative_to(root).as_posix()
-        seen_rel.add(rel)
-        if resolved == source_resolved:
-            if rel in expected_map:
-                expected, mf_name = expected_map[rel]
-                db_item = _verify_db_item(db_item, expected, mf_name)
-            continue
-        if resolved in seen_files:
-            continue
-        seen_files.add(resolved)
-        actual = _sha256_file(f)
-        size = f.stat().st_size
-        mtime = _mtime_kst(f)
-        if rel in expected_map:
-            expected, mf_name = expected_map[rel]
-            status = "verified" if actual == expected else "mismatch"
-            out.append(EvidenceItem("수동 증거", rel, size, mtime, actual, expected, status, f"{mf_name} 대조"))
-        else:
-            out.append(EvidenceItem("수동 증거", rel, size, mtime, actual, None, "computed", f"{folder.name}/ 직접 계산"))
+        target = f.resolve()
+        if f in manifests and target not in listed:
+            continue  # 해시 목록은 다른 목록에 적혀 있을 때만 증거로 점검한다
+        if target not in items:
+            items[target] = _measure(f, "수동 증거", f.relative_to(root).as_posix(), f"{folder.name}/ 직접 계산")
+        for expected, name in listed.pop(target, []):
+            items[target] = _compare(items[target], expected, name)
 
-    for rel, (expected, mf_name) in sorted(expected_map.items()):
-        if rel not in seen_rel:
-            out.append(EvidenceItem("수동 증거", rel, None, None, None, expected, "missing", f"{mf_name}에 있으나 파일 없음"))
-    return db_item, out
+    for target, [(expected, name), *_] in sorted(listed.items()):
+        rel, note = target.relative_to(root).as_posix(), f"{name}에 있으나 파일 없음"
+        items.setdefault(target, EvidenceItem("수동 증거", rel, None, None, None, expected, "missing", note))
 
 
 def _fmt_bytes(size: int | None) -> str:

@@ -26,7 +26,8 @@ section { margin-top: 48px; }
 .soft { color: var(--soft); }
 
 /* 머리글: 왼쪽에 제목, 오른쪽에 실행 번호와 날짜 */
-.doc-head { display: grid; grid-template-columns: 1fr auto; gap: 4px 20px; align-items: start; padding-bottom: 16px; margin-bottom: 20px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.doc-head { display: grid; grid-template-columns: 1fr fit-content(50%); gap: 4px 20px; align-items: start; padding-bottom: 16px; margin-bottom: 20px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.doc-head > * { min-width: 0; overflow-wrap: anywhere; }
 .doc-head .right { text-align: right; color: var(--soft); }
 .banner { margin-bottom: 14px; padding: 8px 14px; border-left: 4px solid var(--danger); background: #fdf3f2; color: #8c1d17; }
 .banner.warn { border-color: #b27a00; background: #fdf8ec; color: #6b4800; }

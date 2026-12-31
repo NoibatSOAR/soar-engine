@@ -11,7 +11,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from soar_engine import cli, report
+from soar_engine import cli, playbook, report
 from soar_engine.store import COLUMNS, KST, Store, stamp
 
 T0 = datetime(2026, 1, 5, 10, 0, tzinfo=KST)
@@ -493,6 +493,87 @@ class ReportTest(unittest.TestCase):
         self.assertIn("false_positive", html_text)
         self.assertIn("관리자 화면 해제 (엔진 외)", html_text)
         self.assertIn("other_user", html_text)
+
+    def test_run_name_stays_on_top_with_a_custom_title(self):
+        code, _, stderr = self._ctl("report", "--from", self.copy, "--out", self.out, "--title", "주간 보고")
+        self.assertEqual((code, stderr), (0, ""))
+        head = self.out.read_text(encoding="utf-8").split("<header", 1)[1].split("</header>", 1)[0]
+        self.assertIn("<h1>주간 보고</h1>", head)
+        self.assertIn("실행 #2 · 2차 테스트", head)
+
+    def test_every_reason_has_a_korean_name(self):
+        self.assertEqual(set(playbook.REASONS) - set(report.REASON_NAMES), set())
+
+    def _evidence(self, *paths: Path) -> dict[str, tuple[str, str]]:
+        """증거 이름마다 (상태, 비고)."""
+        data = report.load_data(self.copy, evidence_paths=list(paths))
+        self.assertEqual(len({e.name for e in data.evidence}), len(data.evidence))
+        return {e.name: (e.status, e.note) for e in data.evidence}
+
+    def test_sha256sums_is_checked_like_other_hash_lists(self):
+        ev_dir = self.dir / "sums"
+        (ev_dir / "web").mkdir(parents=True)
+        for name in ("good.log", "bad.log", "web/access.log"):
+            (ev_dir / name).write_text(f"{name}\n", encoding="utf-8")
+
+        def digest(name: str) -> str:
+            return hashlib.sha256((ev_dir / name).read_bytes()).hexdigest()
+
+        # 옆의 .sha256은 맞고 SHA256SUMS만 틀린 파일도 불일치로 나와야 한다
+        (ev_dir / "web" / "access.log.sha256").write_text(f"{digest('web/access.log')}  access.log\n", encoding="utf-8")
+        sums = ev_dir / "SHA256SUMS"
+        sums.write_text(
+            f"{digest('good.log')}  ./good.log\n"
+            f"{'0' * 64}  ./bad.log\n"
+            f"{'0' * 64}  ./web/access.log\n"
+            f"{digest('web/access.log.sha256')}  ./web/access.log.sha256\n"
+            f"{'a' * 64}  ./gone.log\n"
+            f"{hashlib.sha256(b'').hexdigest()}  ./SHA256SUMS\n",  # sha256sum * > SHA256SUMS로 만들면 자기 이름도 들어간다
+            encoding="utf-8",
+        )
+        found = self._evidence(ev_dir)
+        self.assertEqual(found.pop(self.copy.name)[0], "verified")
+        self.assertEqual(found, {
+            "good.log": ("verified", "SHA256SUMS 대조"),
+            "bad.log": ("mismatch", "SHA256SUMS 대조"),
+            "web/access.log": ("mismatch", "SHA256SUMS 대조"),
+            "web/access.log.sha256": ("verified", "SHA256SUMS 대조"),
+            "gone.log": ("missing", "SHA256SUMS에 있으나 파일 없음"),
+        })
+
+        # 목록 파일만 넘겨도 같고, 먼저 넘긴 파일도 뒤에 넘긴 목록과 대조한다
+        found = self._evidence(ev_dir / "bad.log", sums)
+        self.assertEqual(found["bad.log"], ("mismatch", "SHA256SUMS 대조"))
+        self.assertEqual(found["./web/access.log.sha256"], ("verified", "SHA256SUMS 대조"))
+        self.assertEqual(found["./gone.log"][0], "hash_only")
+        self.assertNotIn("./SHA256SUMS", found)
+
+    def test_source_db_is_checked_against_every_hash_list(self):
+        # 내보낼 때 만든 .sha256은 맞아도 SHA256SUMS의 값이 다르면 알려야 한다
+        sums = self.dir / "SHA256SUMS"
+        sums.write_text(f"{'0' * 64}  {self.copy.name}\n", encoding="utf-8")
+        self.assertEqual(self._evidence(sums), {self.copy.name: ("mismatch", "SHA256SUMS 대조")})
+
+    def test_hash_list_encodings(self):
+        log_file = self.dir / "접속.log"
+        log_file.write_text("GET /\n", encoding="utf-8")
+        line = f"{hashlib.sha256(log_file.read_bytes()).hexdigest()}  {log_file.name}\r\n"
+        manifest = self.dir / "list.sha256"
+        # Windows PowerShell의 >는 BOM이 있는 UTF-16 LE로 적는다
+        for raw in (line.encode("utf-16"), b"\xfe\xff" + line.encode("utf-16-be"), line.encode("utf-8-sig"), line.encode()):
+            with self.subTest(raw=raw[:4]):
+                manifest.write_bytes(raw)
+                self.assertEqual(self._evidence(manifest)[log_file.name], ("verified", "list.sha256 대조"))
+
+        # 읽을 수 없으면 이유를 적고 끝난다
+        for raw in (line.encode("cp949"), b"\xff\xfe\x00", line.encode("utf-16-le")):
+            with self.subTest(raw=raw[:4]):
+                manifest.write_bytes(raw)
+                code, _, stderr = self._ctl("report", "--from", self.copy, "--out", self.out, "--evidence", manifest)
+                self.assertEqual(code, 1)
+                self.assertIn("list.sha256", stderr)
+                self.assertRegex(stderr, "UTF-8이나 UTF-16|형식이 맞지 않음")
+                self.assertFalse(self.out.exists())
 
     def test_refuses_invalid_inputs_and_existing_output(self):
         # 엔진이 쓰고 있는 WAL DB 거부

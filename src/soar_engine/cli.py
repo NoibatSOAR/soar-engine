@@ -412,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         action="append",
         default=[],
-        help="함께 담을 수동 수집 증거(파일, 폴더, .sha256 목록). 여러 번 줄 수 있다",
+        help="함께 담을 수동 수집 증거(파일, 폴더, .sha256이나 SHA256SUMS 목록). 여러 번 줄 수 있다",
     )
     c.add_argument("--title", help="보고서 제목")
     c.set_defaults(run=_report)
